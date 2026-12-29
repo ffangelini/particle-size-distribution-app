@@ -7,6 +7,11 @@ namespace psd
 pub const TOOLCHAIN_VERSION: str = "blood-0.0.26"
 pub const STATS_VERSION: str = "poc0-v1"
 pub const ENGINE: str = "blood-pure"
+// Blur QC [PROPOSED threshold]: Laplacian variance of the 1/4-box-downscaled
+// luma (pre-flat-field, pre-threshold). POC-0.1 calibration from the Blood
+// binary on the fixture: original 929.30, GaussianBlur(2) 200.81,
+// GaussianBlur(4) 31.67 -> thr=400 sits between original and blur2.
+pub const BLUR_THRESHOLD_PROPOSED: f64 = 400.0
 
 @derive(Copy)
 pub struct ParticleRec {
@@ -299,6 +304,194 @@ pub fn otsu_threshold(gray: [u8]) -> u64 {
     best_t
 }
 
+// ---------- blur QC (POC-0.1): 1/4 box downscale + Laplacian variance ----------
+
+// Box-average downscale by factor 4 (partial blocks at edges averaged in-bounds).
+pub fn downscale4(gray: [u8], w: u64, h: u64) -> (Vec<u8>, u64, u64) {
+    let dw = (w + 3u64) / 4u64
+    let dh = (h + 3u64) / 4u64
+    let out: Vec<u8> = Vec.filled(dw * dh, 0u8)
+    let dy: u64 = 0
+    while dy < dh {
+        let dx: u64 = 0
+        while dx < dw {
+            let x0 = dx * 4u64
+            let y0 = dy * 4u64
+            let sum: u64 = 0
+            let cnt: u64 = 0
+            let yy: u64 = 0
+            while yy < 4u64 && y0 + yy < h {
+                let xx: u64 = 0
+                while xx < 4u64 && x0 + xx < w {
+                    sum = sum + gray[(y0 + yy) * w + x0 + xx].to_u64()
+                    cnt += 1
+                    xx += 1
+                }
+                yy += 1
+            }
+            if cnt > 0u64 { out[dy * dw + dx] = (sum / cnt).to_u8() }
+            dx += 1
+        }
+        dy += 1
+    }
+    (out, dw, dh)
+}
+
+// Variance of the 4-neighbour Laplacian [0 1 0; 1 -4 1; 0 1 0] over interior pixels.
+pub fn laplacian_variance(gray: [u8], w: u64, h: u64) -> f64 {
+    if w < 3u64 || h < 3u64 { return 0.0 }
+    let sum: f64 = 0.0
+    let sumsq: f64 = 0.0
+    let cnt: f64 = 0.0
+    let y: u64 = 1
+    while y < h - 1u64 {
+        let x: u64 = 1
+        while x < w - 1u64 {
+            let c = gray[y * w + x].to_i64()
+            let lap = gray[(y - 1u64) * w + x].to_i64() + gray[(y + 1u64) * w + x].to_i64()
+                + gray[y * w + x - 1u64].to_i64() + gray[y * w + x + 1u64].to_i64() - 4i64 * c
+            let lv = lap.to_f64()
+            sum = sum + lv
+            sumsq = sumsq + lv * lv
+            cnt += 1.0
+            x += 1
+        }
+        y += 1
+    }
+    if cnt <= 0.0 { return 0.0 }
+    let mean = sum / cnt
+    let var = sumsq / cnt - mean * mean
+    if var < 0.0 { 0.0 } else { var }
+}
+
+// ---------- EXIF orientation (POC-0.1): minimal JPEG APP1/TIFF parser ----------
+
+fn rd16(data: [u8], off: u64, le: bool) -> u64 {
+    if le {
+        data[off].to_u64() + 256u64 * data[off + 1u64].to_u64()
+    } else {
+        256u64 * data[off].to_u64() + data[off + 1u64].to_u64()
+    }
+}
+
+fn rd32(data: [u8], off: u64, le: bool) -> u64 {
+    if le {
+        data[off].to_u64() + 256u64 * data[off + 1u64].to_u64() + 65536u64 * data[off + 2u64].to_u64() + 16777216u64 * data[off + 3u64].to_u64()
+    } else {
+        16777216u64 * data[off].to_u64() + 65536u64 * data[off + 1u64].to_u64() + 256u64 * data[off + 2u64].to_u64() + data[off + 3u64].to_u64()
+    }
+}
+
+fn exif_parse_tiff(data: [u8], t0: u64) -> (u64, u64) {
+    if t0 + 8u64 > data.len() { return (1u64, 2u64) }
+    let le: bool = if data[t0] == 73u8 && data[t0 + 1u64] == 73u8 {
+        true
+    } else if data[t0] == 77u8 && data[t0 + 1u64] == 77u8 {
+        false
+    } else {
+        return (1u64, 2u64)
+    }
+    if rd16(data, t0 + 2u64, le) != 42u64 { return (1u64, 2u64) }
+    let ifd = t0 + rd32(data, t0 + 4u64, le)
+    if ifd + 2u64 > data.len() { return (1u64, 2u64) }
+    let count = rd16(data, ifd, le)
+    let entries = ifd + 2u64
+    if count > (data.len() - entries) / 12u64 { return (1u64, 2u64) }
+    let i: u64 = 0
+    while i < count {
+        let e = entries + i * 12u64
+        if rd16(data, e, le) == 274u64 {
+            let typ = rd16(data, e + 2u64, le)
+            let v: u64 = if typ == 3u64 {
+                rd16(data, e + 8u64, le)
+            } else if typ == 4u64 {
+                rd32(data, e + 8u64, le)
+            } else {
+                return (1u64, 2u64)
+            }
+            if v >= 1u64 && v <= 8u64 { return (v, 1u64) }
+            return (1u64, 2u64)
+        }
+        i += 1
+    }
+    (1u64, 1u64)
+}
+
+// Returns (orientation, status): status 0 = no EXIF orientation found (default
+// 1, not an error), 1 = parsed OK, 2 = EXIF present but unparseable (fail-soft:
+// caller proceeds unrotated and warns). Non-JPEG input yields (1, 0).
+pub fn exif_parse(data: [u8]) -> (u64, u64) {
+    if data.len() < 4u64 || data[0] != 255u8 || data[1] != 216u8 { return (1u64, 0u64) }
+    let pos: u64 = 2
+    while pos + 4u64 <= data.len() {
+        if data[pos] != 255u8 { return (1u64, 2u64) }
+        let marker = data[pos + 1u64].to_u64()
+        if marker == 218u64 { break }
+        if marker == 216u64 || marker == 1u64 || (marker >= 208u64 && marker <= 215u64) {
+            pos += 2u64
+            continue
+        }
+        let seglen = 256u64 * data[pos + 2u64].to_u64() + data[pos + 3u64].to_u64()
+        if seglen < 2u64 || pos + 2u64 + seglen > data.len() { return (1u64, 2u64) }
+        if marker == 225u64 {
+            let p0 = pos + 4u64
+            let plen = seglen - 2u64
+            if plen >= 6u64 && data[p0] == 69u8 && data[p0 + 1u64] == 120u8 && data[p0 + 2u64] == 105u8 && data[p0 + 3u64] == 102u8 && data[p0 + 4u64] == 0u8 && data[p0 + 5u64] == 0u8 {
+                return exif_parse_tiff(data, p0 + 6u64)
+            }
+        }
+        pos += 2u64 + seglen
+    }
+    (1u64, 0u64)
+}
+
+// Apply EXIF orientation correction to an RGBA raster (all 8 flavours; mapping
+// verified against PIL ImageOps.exif_transpose). Identity for 1/invalid.
+pub fn apply_orientation(img: image.Image, orient: u64) -> image.Image {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if orient < 2u64 || orient > 8u64 || w == 0u64 || h == 0u64 { return img.clone() }
+    let swap: bool = orient >= 5u64
+    let dw: u64 = if swap { h } else { w }
+    let dh: u64 = if swap { w } else { h }
+    let out = image.Image { w: dw.to_u32(), h: dh.to_u32(), pixels: Vec.filled(dw * dh * 4u64, 0u8) }
+    let dy: u64 = 0
+    while dy < dh {
+        let dx: u64 = 0
+        while dx < dw {
+            let sx: u64 = if orient == 2u64 || orient == 3u64 {
+                w - 1u64 - dx
+            } else if orient == 5u64 || orient == 6u64 {
+                dy
+            } else if orient == 7u64 || orient == 8u64 {
+                w - 1u64 - dy
+            } else {
+                dx
+            }
+            let sy: u64 = if orient == 3u64 || orient == 4u64 {
+                h - 1u64 - dy
+            } else if orient == 5u64 || orient == 8u64 {
+                dx
+            } else if orient == 6u64 {
+                h - 1u64 - dx
+            } else if orient == 7u64 {
+                h - 1u64 - dx
+            } else {
+                dy
+            }
+            let sat = (sy * w + sx) * 4u64
+            let dat = (dy * dw + dx) * 4u64
+            out.pixels[dat] = img.pixels[sat]
+            out.pixels[dat + 1u64] = img.pixels[sat + 1u64]
+            out.pixels[dat + 2u64] = img.pixels[sat + 2u64]
+            out.pixels[dat + 3u64] = img.pixels[sat + 3u64]
+            dx += 1
+        }
+        dy += 1
+    }
+    out
+}
+
 fn fmt1(x: f64) -> str {
     let s = std.f64.round(x * 10.0).to_i64()
     if s < 0i64 {
@@ -357,6 +550,137 @@ test "otsu splits black white" {
 test "equiv diameter of 30px speck" {
     let d = equiv_d(30u64, 1.0)
     assert near(d, 6.18, 0.05)
+}
+
+fn synth_3x2() -> image.Image {
+    let px: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0
+    while i < 6u64 {
+        px.push((i + 1u64).to_u8())
+        px.push(0u8)
+        px.push(0u8)
+        px.push(255u8)
+        i += 1
+    }
+    image.Image { w: 3u32, h: 2u32, pixels: px }
+}
+
+fn r_seq(img: image.Image) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0
+    while i < img.pixels.len() {
+        out.push(img.pixels[i])
+        i += 4u64
+    }
+    out
+}
+
+test "orientation transforms on synthetic 3x2" {
+    let o6 = apply_orientation(synth_3x2(), 6u64)
+    assert o6.w == 2u32 && o6.h == 3u32
+    assert r_seq(o6) == [4u8, 1u8, 5u8, 2u8, 6u8, 3u8]
+    let o8 = apply_orientation(synth_3x2(), 8u64)
+    assert o8.w == 2u32 && o8.h == 3u32
+    assert r_seq(o8) == [3u8, 6u8, 2u8, 5u8, 1u8, 4u8]
+    let o3 = apply_orientation(synth_3x2(), 3u64)
+    assert o3.w == 3u32 && o3.h == 2u32
+    assert r_seq(o3) == [6u8, 5u8, 4u8, 3u8, 2u8, 1u8]
+    let o2 = apply_orientation(synth_3x2(), 2u64)
+    assert r_seq(o2) == [3u8, 2u8, 1u8, 6u8, 5u8, 4u8]
+    let o1 = apply_orientation(synth_3x2(), 1u64)
+    assert r_seq(o1) == [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+}
+
+test "blur metric sharp vs blurred synthetic" {
+    let sharp: Vec<u8> = Vec.new<u8>()
+    let y: u64 = 0
+    while y < 16u64 {
+        let x: u64 = 0
+        while x < 16u64 {
+            sharp.push(if (x / 2u64) % 2u64 == 0u64 { 255u8 } else { 0u8 })
+            x += 1
+        }
+        y += 1
+    }
+    let blurred: Vec<u8> = Vec.new<u8>()
+    let y2: u64 = 0
+    while y2 < 16u64 {
+        let x2: u64 = 0
+        while x2 < 16u64 {
+            let xm = if x2 > 0u64 { x2 - 1u64 } else { 0u64 }
+            let xp = if x2 + 1u64 < 16u64 { x2 + 1u64 } else { 15u64 }
+            let a = sharp[y2 * 16u64 + xm].to_u64()
+            let b = sharp[y2 * 16u64 + x2].to_u64()
+            let c = sharp[y2 * 16u64 + xp].to_u64()
+            blurred.push(((a + b + c) / 3u64).to_u8())
+            x2 += 1
+        }
+        y2 += 1
+    }
+    let vs = laplacian_variance(sharp.view_of(), 16u64, 16u64)
+    let vb = laplacian_variance(blurred.view_of(), 16u64, 16u64)
+    assert vs > vb
+    assert vs > 4.0 * vb
+    let (small, sw, sh) = downscale4(sharp.view_of(), 16u64, 16u64)
+    assert sw == 4u64 && sh == 4u64 && small.len() == 16u64
+    let (flat, fw, fh) = downscale4(blurred.view_of(), 3u64, 3u64)
+    assert fw == 1u64 && fh == 1u64 && flat.len() == 1u64
+    assert laplacian_variance(small.view_of(), sw, sh) >= 0.0
+}
+
+fn synth_jpeg_exif(orient: u64, le: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(255u8)
+    b.push_byte(216u8)
+    b.push_byte(255u8)
+    b.push_byte(225u8)
+    b.push_u16_be(34u64.to_u16())
+    b.push_byte(69u8)
+    b.push_byte(120u8)
+    b.push_byte(105u8)
+    b.push_byte(102u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    if le {
+        b.push_byte(73u8)
+        b.push_byte(73u8)
+        b.push_u16_le(42u64.to_u16())
+        b.push_u32_le(8u64.to_u32())
+        b.push_u16_le(1u64.to_u16())
+        b.push_u16_le(274u64.to_u16())
+        b.push_u16_le(3u64.to_u16())
+        b.push_u32_le(1u64.to_u32())
+        b.push_u16_le(orient.to_u16())
+        b.push_byte(0u8)
+        b.push_byte(0u8)
+    } else {
+        b.push_byte(77u8)
+        b.push_byte(77u8)
+        b.push_u16_be(42u64.to_u16())
+        b.push_u32_be(8u64.to_u32())
+        b.push_u16_be(1u64.to_u16())
+        b.push_u16_be(274u64.to_u16())
+        b.push_u16_be(3u64.to_u16())
+        b.push_u32_be(1u64.to_u32())
+        b.push_u16_be(orient.to_u16())
+        b.push_byte(0u8)
+        b.push_byte(0u8)
+    }
+    b.push_u32_le(0u64.to_u32())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "exif orientation parser le be bad" {
+    let (o1, s1) = exif_parse(synth_jpeg_exif(6u64, true).view_of())
+    assert o1 == 6u64 && s1 == 1u64
+    let (o2, s2) = exif_parse(synth_jpeg_exif(3u64, false).view_of())
+    assert o2 == 3u64 && s2 == 1u64
+    let bad: Vec<u8> = [255u8, 216u8, 255u8, 225u8, 0u8, 14u8, 69u8, 120u8, 105u8, 102u8, 0u8, 0u8, 73u8, 73u8]
+    let (o3, s3) = exif_parse(bad.view_of())
+    assert o3 == 1u64 && s3 == 2u64
+    let png: Vec<u8> = [137u8, 80u8, 78u8, 71u8]
+    let (o4, s4) = exif_parse(png.view_of())
+    assert o4 == 1u64 && s4 == 0u64
 }
 
 // ---------- template (3840x2400 @ 11.1628 px/mm, research/first-image-kit) ----------
@@ -444,6 +768,28 @@ fn make_template_calib() -> image.Image {
         }
         fill_rect(mut img, tx0, y_bar - tick_half, tx0 + 5i64, y_bar + tick_half, 0u8)
         i += 1
+    }
+    // centre mini scale bar (POC-0.1): 20mm span 223px between outer tick faces,
+    // centred 18mm below crosshair centre (y=1200+round(18*11.1628)=1401),
+    // 17px thick, 5 ticks every 5mm. Keep in sync with make_template.py.
+    let mini_w: i64 = 223
+    let mini_left = cx - mini_w / 2i64
+    let mini_right = mini_left + mini_w - 1i64
+    let y_mini = cy + mm_px(18.0)
+    fill_rect(mut img, mini_left, y_mini - 8i64, mini_right, y_mini + 8i64, 0u8)
+    let j: i64 = 0
+    while j < 5i64 {
+        let tx0: i64 = if j == 0i64 {
+            mini_left
+        } else if j == 4i64 {
+            mini_right - 5i64
+        } else {
+            let c0 = mini_left.to_f64() + 2.5
+            let c4 = (mini_right - 5i64).to_f64() + 2.5
+            std.f64.round(c0 + j.to_f64() * (c4 - c0) / 4.0 - 2.5).to_i64()
+        }
+        fill_rect(mut img, tx0, y_mini - tick_half, tx0 + 5i64, y_mini + tick_half, 0u8)
+        j += 1
     }
     // shortcut: numeric tick labels omitted, no text primitive in pkg/image (S2); ticks are 10mm apart
     img
@@ -673,8 +1019,13 @@ fn build_svg(sorted: [f64], st: Stats) -> str {
     s
 }
 
-fn qc_lines(st: Stats, coverage_pct: f64, clump_pct: f64, cutoff_um: f64) -> str {
+fn qc_lines(st: Stats, coverage_pct: f64, clump_pct: f64, cutoff_um: f64, blur_val: f64) -> str {
     let s: str = ""
+    if blur_val >= BLUR_THRESHOLD_PROPOSED {
+        s.push("QC PASS blur ${fmt2(blur_val)} [PROPOSED thr=${fmt2(BLUR_THRESHOLD_PROPOSED)}]\n")
+    } else {
+        s.push("QC WARN blur ${fmt2(blur_val)} [PROPOSED thr=${fmt2(BLUR_THRESHOLD_PROPOSED)}]\n")
+    }
     if st.n >= 100u64 {
         s.push("QC PASS n_accepted>=100 [PROPOSED] N=${st.n}\n")
     } else {
@@ -706,6 +1057,7 @@ fn build_datasheet(
     image_path: str, sha: str, otsu_t: u64, cx: u64, cy: u64, cleared_px: u64,
     n_edge: u64, n_speck: u64, n_sliver: u64, st: Stats, coverage_pct: f64, clump_pct: f64,
     um_per_px: f64, cutoff_um: f64, min_area: u64, created_at: str, db_ms: u64, bg_box: u64,
+    blur_val: f64, orient_applied: u64,
 ) -> str {
     let s: str = ""
     s.push("# PARTICLE-SIZE DATASHEET (POC-0 prototype)\n\n")
@@ -718,10 +1070,11 @@ fn build_datasheet(
     s.push("- Image: ${image_path} sha256:${sha}\n")
     s.push("- Engine: blood-pure, toolchain blood-0.0.26, stats poc0-v1; diameter = area-equivalent sqrt(4A/pi)\n")
     s.push("- Segmenter: luma -> ${if bg_box > 2u64 { "self flat-field box=${bg_box}px (no blank frame in POC-0) -> " } else { "" }}Otsu(threshold=${otsu_t}) -> crosshair centre-line flood-remove + band-exclude -> connected components -> speck/min-area + sliver-shape + border exclusion\n")
+    s.push("- EXIF orientation_applied: ${orient_applied} (JPEG APP1/TIFF applied to decoded raster before luma; 1=upright/none)\n")
     s.push("- Crosshair: centre lines at px=(${cx},${cy}) by dark-projection peak in central band; centre-component pixels cleared=${cleared_px}; +-11px band along detected arms also excluded (particles touching ink are lost, by design)\n")
     s.push("- Cutoff: min_area=${min_area}px = equiv ${fmt2(cutoff_um)} um at supplied scale\n\n")
     s.push("## QC\n\n")
-    s.push("${qc_lines(st, coverage_pct, clump_pct, cutoff_um)}\n")
+    s.push("${qc_lines(st, coverage_pct, clump_pct, cutoff_um, blur_val)}\n")
     s.push("- N accepted: ${st.n}  edge-rejected: ${n_edge}  speck components (<min_area): ${n_speck}  sliver-rejected (thin: equiv_diam>3*min(bbox) or fill<0.30 & aspect>3.5; e.g. vignette/moire streaks): ${n_sliver}\n")
     s.push("- Coverage: ${fmt2(coverage_pct)}% of frame (accepted particle area)\n")
     s.push("- Clump-suspect: ${fmt2(clump_pct)}% of accepted area in components >3000px [PROPOSED proxy]\n\n")
@@ -738,7 +1091,7 @@ fn build_datasheet(
     s.push("| Main-peak mode (vol, sqrt2 bins >100um) | - | ${fmt1(st.mode_vol)} um | - |\n\n")
     s.push("- KDE (display only; headline numbers are empirical): Gaussian on ln d, volume-weighted, silverman_nrd0 h=${fmt3(st.kde_h)} ln um (floor 0.25*ln(sqrt2)=0.087), n_eff=${fmt1(st.kde_neff)}; see chart.svg panel 2. Flag kde_low_neff if n_eff<100 [PROPOSED].\n\n")
     s.push("## Assumptions & method\n\n")
-    s.push("diameter = area-equivalent sqrt(4A/pi); volume proportional d^3 assumes one shape factor and density (fines/boulders caveat); quantiles log-linear in ln d (poc0-v1), clamped; percentages are of detected >= cutoff only; sweet spot is centred on this run's own Dv50 (width/concentration measure, not a target) [PROPOSED]; W60 endpoints 20/80 percentiles of volume above 100 um [PROPOSED coarsepeak60_v1]; QC thresholds [PROPOSED] in QC block; no flat-field (no blank frame in POC-0); photo method ranks settings repeatably, it does not reproduce laser-diffraction Dv50.\n")
+    s.push("diameter = area-equivalent sqrt(4A/pi); volume proportional d^3 assumes one shape factor and density (fines/boulders caveat); quantiles log-linear in ln d (poc0-v1), clamped; percentages are of detected >= cutoff only; sweet spot is centred on this run's own Dv50 (width/concentration measure, not a target) [PROPOSED]; W60 endpoints 20/80 percentiles of volume above 100 um [PROPOSED coarsepeak60_v1]; QC thresholds [PROPOSED] in QC block; ${if bg_box > 2u64 { "self flat-field box=${bg_box}px applied before Otsu (run parameter background_box=${bg_box}, no blank frame in POC-0)" } else { "no flat-field applied (run parameter background_box=0, no blank frame in POC-0)" }}; blur QC is Laplacian variance of 1/4-box-downscaled luma before flat-field/threshold; photo method ranks settings repeatably, it does not reproduce laser-diffraction Dv50.\n")
     s
 }
 
@@ -757,6 +1110,18 @@ pub fn do_template(outdir: str) needs { std.sys.Stdio, std.sys.Fs } fails { std.
     std.sys.Fs.write_atomic(p2, png2.view_of())?
     std.sys.Stdio.write_out("wrote ${p2} (${png2.len()} bytes)\n")?
     std.sys.Stdio.write_out("note: 3840x2400 @11.1628px/mm; numeric tick labels omitted (no text primitive in pkg/image, S2)\n")?
+}
+
+// Read one newline-terminated line from stdin, one byte at a time so piped
+// multi-line input and interactive terminals both work (Stdio.read_in_max).
+fn prompt_line(label: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.write_out(label)?
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    while std.sys.Stdio.read_in_max(mut buf, 1u64)? > 0u64 {
+        let last = buf.view_of()[buf.len() - 1u64]
+        if last == 10u8 { break }
+    }
+    buf.to_str()?.trim().clone()
 }
 
 pub fn do_analyze(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, image.Error, sql.Error, std.Overflow } {
@@ -818,18 +1183,56 @@ pub fn do_analyze(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock 
             i += 1
         }
     }
+    // S3 prompts (POC-0.1): missing metadata flags prompt on stdin; explicit flags win.
+    if grinder.is_empty() { grinder = prompt_line("grinder: ")? }
+    if setting.is_empty() { setting = prompt_line("setting: ")? }
+    if coffee.is_empty() { coffee = prompt_line("coffee: ")? }
+    if processing.is_empty() { processing = prompt_line("processing: ")? }
+    if !mode_set {
+        let ans = prompt_line("frozen before grinding? [y/n]: ")?
+        if ans == "y" || ans == "Y" || ans == "yes" || ans == "Yes" || ans == "YES" {
+            frozen = true
+            mode_set = true
+        } else if ans == "n" || ans == "N" || ans == "no" || ans == "No" || ans == "NO" {
+            frozen = false
+            mode_set = true
+        }
+    }
     if path.is_empty() || grinder.is_empty() || setting.is_empty() || coffee.is_empty() || processing.is_empty() || !mode_set || um_per_px <= 0.0 {
-        std.sys.Stdio.eprintln("error: analyze requires <png> --grinder X --setting Y --coffee Z --processing P --room-temp|--frozen --um-per-px <v> [--db psd.db] [--out DIR] [--min-area 30]")
+        std.sys.Stdio.eprintln("error: analyze requires <image.png|jpg> --grinder X --setting Y --coffee Z --processing P --room-temp|--frozen --um-per-px <v> [--db psd.db] [--out DIR] [--min-area 30] (missing metadata flags prompt on stdin)")
         fail std.Malformed { at: 0u64 }
     }
-    // decode (raised cap) -> luma -> Otsu
+    // decode (raised cap) -> luma -> Otsu; format detected by magic bytes, not extension
     let bytes = std.sys.Fs.read(path)?
     let caps = image.Caps { max_pixels: 67_108_864u64 }
-    let img = image.decode(bytes.view_of(), caps)?
+    let is_jpeg: bool = bytes.len() >= 2u64 && bytes[0] == 255u8 && bytes[1] == 216u8
+    let is_png: bool = bytes.len() >= 4u64 && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+    let img_format: str = if is_jpeg { "jpeg" } else if is_png { "png" } else { "other" }
+    let img_decode_raw = if is_jpeg {
+        image.jpeg_decode(bytes.view_of(), caps, 8u32)?
+    } else {
+        image.decode(bytes.view_of(), caps)?
+    }
+    let img = img_decode_raw
+    // EXIF orientation (JPEG only): transform decoded raster before pipeline, fail-soft.
+    let orient_applied: u64 = 1
+    if is_jpeg {
+        let (eo, estatus) = exif_parse(bytes.view_of())
+        if estatus == 2u64 {
+            std.sys.Stdio.write_out("WARN exif_orientation unparseable (JPEG APP1/TIFF); proceeding unrotated orientation_applied=1\n")?
+            orient_applied = 1
+        } else {
+            orient_applied = eo
+            if eo != 1u64 {
+                img = apply_orientation(img, eo)
+                std.sys.Stdio.write_out("exif orientation=${eo} applied to decoded raster before pipeline\n")?
+            }
+        }
+    }
     let w = img.w.to_u64()
     let h = img.h.to_u64()
     let npix = w * h
-    std.sys.Stdio.write_out("decoded ${img.w}x${img.h} path=${path}\n")?
+    std.sys.Stdio.write_out("decoded ${img.w}x${img.h} format=${img_format} orientation_applied=${orient_applied} path=${path}\n")?
     let gray: Vec<u8> = Vec.filled(npix, 0u8)
     let p: u64 = 0
     while p < npix {
@@ -838,6 +1241,10 @@ pub fn do_analyze(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock 
         gray[p] = lum.to_u8()
         p += 1
     }
+    // Blur QC probe (POC-0.1): Laplacian variance on 1/4-downscaled luma,
+    // computed before flat-field and threshold (read-only; pipeline unchanged).
+    let (small_gray, small_w, small_h) = downscale4(gray.view_of(), w, h)
+    let blur_val = laplacian_variance(small_gray.view_of(), small_w, small_h)
     // Self flat-field (M3 substitute when no blank frame): divide by box-blurred background (SAT).
     if bg_box > 2u64 {
         let rad = bg_box / 2u64
@@ -1206,7 +1613,7 @@ pub fn do_analyze(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock 
     let jpg = image.jpeg_encode(resized, 85u32)?
     // text outputs
     let svg = build_svg(ds.view_of(), st)
-    let datasheet = build_datasheet(run_id, grinder, setting, coffee, processing, frozen, path, sha, thr, px, py, cleared_px, n_edge, n_speck, n_sliver, st, coverage_pct, clump_pct, um_per_px, cutoff_um, min_area, created_at, db_ms, bg_box)
+    let datasheet = build_datasheet(run_id, grinder, setting, coffee, processing, frozen, path, sha, thr, px, py, cleared_px, n_edge, n_speck, n_sliver, st, coverage_pct, clump_pct, um_per_px, cutoff_um, min_area, created_at, db_ms, bg_box, blur_val, orient_applied)
     let js: str = ""
     js.push("{\n")
     js.push("\"run_id\": ${run_id}, \"engine\": \"blood-pure\", \"toolchain\": \"blood-0.0.26\", \"stats_version\": \"poc0-v1\",\n")
@@ -1221,7 +1628,8 @@ pub fn do_analyze(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock 
     js.push("\"fines_vol_pct_lt100\": ${fmt2(st.fines_pct)}, \"n_below100\": ${st.n_below100}, \"oversize_vol_pct_gt1000\": ${fmt2(st.oversize_pct)}, \"n_above1000\": ${st.n_above1000},\n")
     js.push("\"sweet_pct\": ${fmt2(st.sweet_pct)}, \"sweet_lo_um\": ${fmt2(st.sweet_lo)}, \"sweet_hi_um\": ${fmt2(st.sweet_hi)},\n")
     js.push("\"w60_um_coarsepeak60_v1\": ${fmt2(st.w60)}, \"n_coarse_gt100\": ${st.n_coarse}, \"mode_vol_um\": ${fmt2(st.mode_vol)},\n")
-    js.push("\"kde\": {\"mode\": \"gaussian_ln_d_vol_weighted_v1\", \"h_ln_um\": ${fmt3(st.kde_h)}, \"n_eff\": ${fmt2(st.kde_neff)}, \"note\": \"display only\"}\n}\n")
+    js.push("\"kde\": {\"mode\": \"gaussian_ln_d_vol_weighted_v1\", \"h_ln_um\": ${fmt3(st.kde_h)}, \"n_eff\": ${fmt2(st.kde_neff)}, \"note\": \"display only\"},\n")
+    js.push("\"image_format\": \"${img_format}\", \"orientation_applied\": ${orient_applied}, \"blur_laplacian_var_downscale4\": ${fmt2(blur_val)}, \"blur_threshold_proposed\": ${fmt2(BLUR_THRESHOLD_PROPOSED)}\n}\n")
     let csvs: str = "particle_idx,equiv_diameter_um,area_px\n"
     let ci: u64 = 0
     for a3 in accepted.view_of() {
@@ -1238,7 +1646,7 @@ pub fn do_analyze(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock 
     std.sys.write_text("${outdir}/particles.csv", csvs)?
     std.sys.Stdio.write_out("run_id=${run_id} N=${st.n} Dv50=${fmt1(st.dv50)}um APPROXIMATE-SCALE otsu=${thr} crosshair=(${px},${py}) cleared_px=${cleared_px} span_h=${hx1 - hx0 + 1u64}px span_v=${vy1 - vy0 + 1u64}px db_insert_ms=${db_ms} bg_box=${bg_box} overlay_bytes=${jpg.len()}\n")?
     std.sys.Stdio.write_out("coverage=${fmt2(coverage_pct)}% clump_suspect=${fmt2(clump_pct)}% edge_rejected=${n_edge} speck_components=${n_speck} sliver_rejected=${n_sliver}\n")?
-    std.sys.Stdio.write_out("${qc_lines(st, coverage_pct, clump_pct, cutoff_um)}")?
+    std.sys.Stdio.write_out("${qc_lines(st, coverage_pct, clump_pct, cutoff_um, blur_val)}")?
     std.sys.Stdio.write_out("wrote ${outdir}/overlay.jpg ${outdir}/chart.svg ${outdir}/datasheet.md ${outdir}/stats.json ${outdir}/particles.csv (db=${dbpath})\n")?
 }
 
@@ -1259,7 +1667,7 @@ pub fn do_show(dbpath: str, id_text: str) needs { std.sys.Stdio, std.sys.Fs, std
 fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("psd POC-0 (blood 0.0.26)\n")?
     std.sys.Stdio.write_out("  psd template [--out DIR]\n")?
-    std.sys.Stdio.write_out("  psd analyze <png> --grinder X --setting Y --coffee Z --processing P --room-temp|--frozen --um-per-px <v> [--db psd.db] [--out DIR] [--min-area 30] [--background-box 201]\n")?
+    std.sys.Stdio.write_out("  psd analyze <image.png|jpg> --grinder X --setting Y --coffee Z --processing P --room-temp|--frozen --um-per-px <v> [--db psd.db] [--out DIR] [--min-area 30] [--background-box 201] (missing metadata flags prompt on stdin)\n")?
     std.sys.Stdio.write_out("  psd show <run-id> [--db psd.db]\n")?
 }
 
