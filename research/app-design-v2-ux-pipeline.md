@@ -5,6 +5,7 @@ Language: Blood — https://github.com/anomalyco/blood (pinned toolchain 0.0.26)
 Plan: `docs/plans/ux-pipeline-v2.md`. Supersedes the X-T6/espresso assumptions in
 `research/particle-size-distribution-app.md` (v1 synthesis, issue #1) wherever the
 W6–W9 annexes on this branch conflict with it (§12). Date: 2026-12-29.
+Amendment 2026-12-29 (issue #4, W12): §7.1/§7.4 gain the W60 coarse-peak-width metric, §11 item 1 is amended, and `research/w12-laptop-investigation.md` (ThinkPad P1 Gen 4i / LG LP160UQ1-SPB1) is the new annex for §3.5 gates T1–T4.
 
 Annexes copied unchanged onto this branch (see §13 map): W6 capture, W7 CV
 pipeline, W8 data/UX/datasheet, W9 format/libraries. Every factual claim below
@@ -445,6 +446,7 @@ density, spheres) and every output prints that (W8 §3, v1 §7.5 footer).
   `fines_partially_observed` when `cutoff_um > 50` **[PROPOSED]** (only
   [75,100) µm observed); ">1000 µm" at filter scale is main-population tail,
   labelled "oversize", with its n-count doing the honesty work.
+- **60% Coarse Peak Width (Kaffeemacher headline)** `W60 µm = Qcoarse⁻¹(0.80) − Qcoarse⁻¹(0.20)`, coarse = volume distribution renormalised above 100 µm; definition string `coarsepeak60_v1`; **[PROPOSED endpoint convention]** — Kaffeemacher defines it as 'size range containing 60% of coarse (>100µm) mass' but does not publish exact percentiles (W4 §1.4). Printed in µm beside sweet-spot % (absolute vs relative width). Their >~300µm 'scattered' observation is espresso/lab context (W1 §1.2), NOT a filter acceptance limit — do not print it as a verdict.
 - **Mode** = centre of the fullest volume log-bin **above 100 µm**, bin width
   stated (default √2 series); NULL on a top-two tie **[PROPOSED]**.
 - Never a bare "D50": every number carries weighting, diameter definition,
@@ -519,6 +521,8 @@ replace the headline table with the stamped reasons (§4 S10).
 │  Oversize >1000 µm (vol %)    │     —      │      18.4 %  │ n>1000=88  │
 │  Sweet spot (vol %) [PROPOSED]│     —      │      38 %    │            │
 │    band [0.80,1.25]×Dv50 = [576, 900] µm                               │
+│  W60 coarse peak width        │     —      │     420 µm   │            │
+│    coarsepeak60_v1 [PROPOSED]                                          │
 │  Main-peak mode (vol, √2 bins)│     —      │      650     │            │
 ├───────────────────────────────┴──────────────────────────────────────┤
 │ [chart 1] Cumulative by volume Qv(d), log µm axis, Dv10/50/90 ticks, │
@@ -805,7 +809,7 @@ nods so nothing is silently decided.
    ±10% / ±25% (table in §7.2). Consequence: none structural — particles are
    stored, so the band can be switched in `settings` and every stored stat
    recomputed at zero re-analysis cost; but cross-run comparisons are only
-   valid within one definition string.
+   valid within one definition string. AMENDED 2026-12-29 (issue #4): both W60µm and sweet-spot % are printed; user confirmed §11 defaults (items 2-5) and directed laptop investigation in place of manual T-tests (see w12 annex).
 2. **Backlight vs front-diffuse.** DEFAULT: laptop-screen backlight (§3.2/§3.3)
    **conditional on T1–T4 (+T5) passing on the user's desk** (§3.5). Alternative:
    front-diffuse large soft light (W2 §3). Consequence: if any T-test fails, the
