@@ -24,6 +24,10 @@ STROKE_PX = 6  # >=0.5 mm at 11.1628 px/mm (0.54 mm), legibility through diffuse
 BAR_MM = 50.0
 BAR_OUTER_PX = round(BAR_MM * PX_PER_MM)  # 558, between outer tick faces
 BAR_THICK_PX = round(1.5 * PX_PER_MM)  # 17 px (~1.5 mm)
+# Centre mini bar (POC-0.1): 20 mm, centred 18 mm below crosshair centre.
+MINI_BAR_MM = 20.0
+MINI_OUTER_PX = round(MINI_BAR_MM * PX_PER_MM)  # 223, between outer tick faces
+MINI_BAR_DROP_MM = 18.0
 INSET_MM = 15.0
 
 
@@ -112,6 +116,32 @@ def make_calib():
     assert span == BAR_OUTER_PX, f"bar span {span} != {BAR_OUTER_PX}"
     print(f"scale bar: {span} px for {BAR_MM:g} mm -> {span / BAR_MM:.4f} px/mm "
           f"(nominal PX_PER_MM={PX_PER_MM:.4f})")
+
+    # Centre mini scale bar: 20 mm, centred 18 mm below crosshair centre
+    # (y = 1200 + round(18*11.1628) = 1401), 5 ticks every 5 mm, same
+    # thickness/tick geometry as the bottom bar. Keep in sync with Blood
+    # `template` in psd/main.blood (make_template_calib).
+    mini_left = cxp - MINI_OUTER_PX // 2
+    mini_right = mini_left + MINI_OUTER_PX - 1  # inclusive
+    y_mini = cyp + mm(MINI_BAR_DROP_MM)
+    d.rectangle([mini_left, y_mini - half_bar, mini_right, y_mini - half_bar + BAR_THICK_PX - 1],
+                fill=BLACK)
+    mini_tick_top, mini_tick_bot = y_mini - tick_half, y_mini + tick_half
+    for i in range(5):
+        if i == 0:
+            tx0 = mini_left
+        elif i == 4:
+            tx0 = mini_right - STROKE_PX + 1
+        else:
+            centre = mini_left + STROKE_PX / 2 + i * ((mini_right - STROKE_PX + 1 + STROKE_PX / 2) - (mini_left + STROKE_PX / 2)) / 4
+            tx0 = round(centre - STROKE_PX / 2)
+        d.rectangle([tx0, mini_tick_top, tx0 + STROKE_PX - 1, mini_tick_bot], fill=BLACK)
+
+    # Self-check: scan a row through the mini ticks above the mini bar.
+    mini_span = measured_bar_span_px(img, mini_tick_top + 2)
+    assert mini_span == MINI_OUTER_PX, f"mini bar span {mini_span} != {MINI_OUTER_PX}"
+    print(f"centre mini bar: {mini_span} px for {MINI_BAR_MM:g} mm at y={y_mini} "
+          f"(drop {MINI_BAR_DROP_MM:g} mm below centre) -> {mini_span / MINI_BAR_MM:.4f} px/mm")
     return img
 
 
