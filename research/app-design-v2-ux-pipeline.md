@@ -1,6 +1,7 @@
 # Particle-size-distribution app — design v2 (UX + pipeline)
 
 Synthesis worker W10 for https://github.com/ffangelini/particle-size-distribution-app/issues/2
+Language: Blood — https://github.com/anomalyco/blood (pinned toolchain 0.0.26).
 Plan: `docs/plans/ux-pipeline-v2.md`. Supersedes the X-T6/espresso assumptions in
 `research/particle-size-distribution-app.md` (v1 synthesis, issue #1) wherever the
 W6–W9 annexes on this branch conflict with it (§12). Date: 2026-12-29.
