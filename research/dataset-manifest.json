@@ -1,0 +1,92 @@
+{
+  "issue": "https://github.com/ffangelini/particle-size-distribution-app/issues/10",
+  "decision": "docs/plans/mvp-visual-lock-dataset.md",
+  "lock": "docs/visualization-lock.md",
+  "locked_on": "2026-12-29",
+  "originals_location": "/home/fed/particle-size-distribution-app/inbox-first-images/",
+  "originals_gitignored": true,
+  "notes": "Originals are kept outside git; hashes and sizes are for read-only regression verification against this laptop's inbox-first-images/. Apply exclusions from docs/visualization-lock.md (DSCF1555 tape strip excluded, 25.7 um/px). HEIC dimensions read from the primary ispe box (4032x3024); no HEIC decoder required.",
+  "files": [
+    {
+      "filename": "DSCF1547.JPG",
+      "role": "empty calibration frame (session 1)",
+      "sha256": "0543efb4ae5aef2b196832b57c74347fe80e42fd84018dd4a6572b0ec456f610",
+      "bytes": 15572793,
+      "width": 6240,
+      "height": 4160,
+      "notes": "Empty calib frame; empty-frame specificity baseline. Blur probe invalid (no particles)."
+    },
+    {
+      "filename": "DSCF1551.JPG",
+      "role": "session-1 grounds frame",
+      "sha256": "aa47f86f66091905a528d069a38290e48a10f7cb495a7f9684d5aa0b6530bbc0",
+      "bytes": 15008310,
+      "width": 6240,
+      "height": 4160,
+      "notes": "POC-0 datasheet reference; crosshair under grounds (117775 cleared px), self flat-field, approx scale 24.70 um/px, cutoff 152.66 um, N=468, Dv50=1149.6 um."
+    },
+    {
+      "filename": "DSCF1552.JPG",
+      "role": "empty blank frame (session 2 flat-field)",
+      "sha256": "8a0722f6307d28895350cbab883075bee886893d16b2d734be5ae8847dc01239",
+      "bytes": 15767742,
+      "width": 6240,
+      "height": 4160,
+      "notes": "Blank empty frame at final position; real flat-field source for session 2."
+    },
+    {
+      "filename": "DSCF1555.JPG",
+      "role": "primary regression grounds frame (session 2)",
+      "sha256": "119ca351b841519164e576dd8ed45d75abfea4294c760ed5404c51f6f64fe1f4",
+      "bytes": 17567827,
+      "width": 6240,
+      "height": 4160,
+      "notes": "Primary regression; tape strip excluded (crop top 3300px), scale 25.7 um/px. Corrected baseline N=1235, cutoff=158.84 um, Dn50=328 um, Dv50/x50=959 um, Dv10=458 um, Dv90=1464 um, W60=652 um, sweet=42.6%, span=1.05. Full frame with tape gives false Dv50=2609 um. Reference chart: research/xt30-first-analysis/chart-kaffeemacher-style.png."
+    },
+    {
+      "filename": "DSCF1556.JPG",
+      "role": "burst repeatability grounds frame (session 2)",
+      "sha256": "3eeda8812e9f7316bff463811d406569b2b77b0990f9f769af75815ca43361f0",
+      "bytes": 15049179,
+      "width": 6240,
+      "height": 4160,
+      "notes": "Same spread as DSCF1555-1558 burst; tape strip excluded for analysis, scale 25.7 um/px."
+    },
+    {
+      "filename": "DSCF1557.JPG",
+      "role": "burst repeatability grounds frame (session 2)",
+      "sha256": "6e6a5302621fd4bd01bf9031989ecfafca08700f894a953ee4b615ceb9358c62",
+      "bytes": 14912046,
+      "width": 6240,
+      "height": 4160,
+      "notes": "Same spread as DSCF1555-1558 burst; tape strip excluded for analysis, scale 25.7 um/px."
+    },
+    {
+      "filename": "DSCF1558.JPG",
+      "role": "burst repeatability grounds frame (session 2)",
+      "sha256": "b04caea046461971e8d750ed98e578d201d35384aa123ed50a53dc6dc0591c81",
+      "bytes": 16305693,
+      "width": 6240,
+      "height": 4160,
+      "notes": "Same spread as DSCF1555-1558 burst; cropped N=1248, Dv50=962 um (CV ~0.2% vs DSCF1555)."
+    },
+    {
+      "filename": "IMG_0007.HEIC",
+      "role": "iPhone reference-only (not measurement)",
+      "sha256": "0c4405060e16bab5c6d2fd9a6162d601806e2514cd423b0e45341e1c62d5a804",
+      "bytes": 2165231,
+      "width": 4032,
+      "height": 3024,
+      "notes": "Reference-only, not measurement; POC-0 dev fixture. HEIC not an MVP input (JPEG only)."
+    },
+    {
+      "filename": "IMG_0008.HEIC",
+      "role": "iPhone reference-only (not measurement)",
+      "sha256": "8fedbb097dd7f801a471bdfe6b144b015690da9f8650ab33ae99d1ee5ec45745",
+      "bytes": 4307506,
+      "width": 4032,
+      "height": 3024,
+      "notes": "Reference-only, not measurement; POC-0 dev fixture. HEIC not an MVP input (JPEG only)."
+    }
+  ]
+}
