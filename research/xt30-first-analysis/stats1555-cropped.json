@@ -1,0 +1,16 @@
+{
+"run_id": 1, "engine": "blood-pure", "toolchain": "blood-0.0.26", "stats_version": "poc0-v1",
+"image": "/tmp/opencode/xt30-analyze/DSCF1555-notape.jpg", "image_sha256": "1adf8d4e6cecdc0ac31e95c3f55f0f915d1e6f0d9c3938c423f9ec9acdcc1458", "w": 6240, "h": 3300, "otsu_threshold": 150,
+"crosshair_cx_px": 3083, "crosshair_cy_px": 1987, "crosshair_cleared_px": 108968,
+"um_per_px": 25.70, "scale_label": "APPROXIMATE-PERSPECTIVE", "background_box_px": 201,
+"n_accepted": 1235, "n_edge_rejected": 4, "n_speck_components": 1946, "n_sliver_rejected": 1, "min_area_px": 30, "cutoff_um": 158.84,
+"coverage_pct": 1.74, "clump_suspect_pct": 2.93, "db_insert_ms": 29,
+"dn10_um": 183.41, "dn50_um": 328.09, "dn90_um": 795.50, "ds50_um": 753.31,
+"dv10_um": 457.60, "dv50_um": 959.27, "dv90_um": 1464.05,
+"d32_um": 782.75, "d43_um": 964.98, "span_vol": 1.05,
+"fines_vol_pct_lt100": 0.00, "n_below100": 0, "oversize_vol_pct_gt1000": 43.80, "n_above1000": 54,
+"sweet_pct": 42.63, "sweet_lo_um": 767.42, "sweet_hi_um": 1199.09,
+"w60_um_coarsepeak60_v1": 651.79, "n_coarse_gt100": 1235, "mode_vol_um": 951.37,
+"kde": {"mode": "gaussian_ln_d_vol_weighted_v1", "h_ln_um": 0.136, "n_eff": 179.65, "note": "display only"},
+"image_format": "jpeg", "orientation_applied": 1, "blur_laplacian_var_downscale4": 274.07, "blur_threshold_proposed": 400.00
+}
