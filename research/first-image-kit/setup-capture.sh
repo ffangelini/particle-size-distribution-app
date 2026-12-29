@@ -192,6 +192,20 @@ if [ ! -f "$PNG" ]; then
   exit 1
 fi
 
+viewer_fullscreen=0
+if command -v loupe >/dev/null 2>&1; then
+  viewer_cmd=(loupe --fullscreen "$PNG")
+  viewer_fullscreen=1
+elif command -v eog >/dev/null 2>&1; then
+  viewer_cmd=(eog --fullscreen "$PNG")
+  viewer_fullscreen=1
+elif command -v omaview >/dev/null 2>&1; then
+  # omaview has no fullscreen flag (`omaview help open`); opens in a window.
+  viewer_cmd=(omaview open "$PNG")
+else
+  viewer_cmd=(xdg-open "$PNG")
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "=== DRY RUN ($MODE) — nothing will be changed ==="
   echo "1. Save current brightness: $(read_brightness) / $(read_max) to $STATE_DIR/psd-capture-setup.state"
@@ -203,10 +217,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "2. ERROR: no writable brightness path (sysfs not writable, no brightnessctl)"
   fi
   echo "3. Read back $BRIGHTNESS_FILE and verify == $TARGET"
-  if command -v eog >/dev/null 2>&1; then
-    echo "4. Launch detached: eog --fullscreen \"$PNG\" (record PID)"
-  else
-    echo "4. Launch detached: xdg-open \"$PNG\" (record PID; eog not installed)"
+  printf '4. Launch detached:'; printf ' %q' "${viewer_cmd[@]}"; echo ' (record PID)'
+  if [ "$viewer_fullscreen" -eq 0 ]; then
+    echo "   Fullscreen not guaranteed: press F11 / fullscreen button in the viewer, then ruler-check the 50mm bar."
   fi
   if command -v systemd-inhibit >/dev/null 2>&1; then
     echo "5. Launch detached: systemd-inhibit --what=idle:sleep --mode=block ... (record PID)"
@@ -292,15 +305,13 @@ else
   echo "Brightness: $now / $(read_max)"
 fi
 
-if command -v eog >/dev/null 2>&1; then
-  eog --fullscreen "$PNG" >/dev/null 2>&1 &
-  viewer_pid="$!"
-else
-  xdg-open "$PNG" >/dev/null 2>&1 &
-  viewer_pid="$!"
-fi
+"${viewer_cmd[@]}" >/dev/null 2>&1 &
+viewer_pid="$!"
 echo "$viewer_pid" > "$viewer_pidfile"
-echo "Viewer launched (PID $viewer_pid): $PNG"
+echo "Viewer launched (PID $viewer_pid): ${viewer_cmd[*]}"
+if [ "$viewer_fullscreen" -eq 0 ]; then
+  echo "Fullscreen not guaranteed: press F11 / fullscreen button in the viewer, then ruler-check the 50mm bar."
+fi
 
 if command -v systemd-inhibit >/dev/null 2>&1; then
   systemd-inhibit --what=idle:sleep --mode=block --why="PSD capture setup" sleep infinity >/dev/null 2>&1 &
