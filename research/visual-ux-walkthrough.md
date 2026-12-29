@@ -82,8 +82,8 @@ of the app's outline QA view: top-down grounds on white, each particle outlined
 in cyan or magenta; the touching pair at centre is split into a cyan particle
 and a magenta particle with a visible dividing line.*
 
-> **This is the proof view — red outline = touching pair the app split; if
-> outlines look wrong you re-spread and retake.**
+> **This is the proof view — the touching pair at centre (cyan + magenta halves)
+> is the split; if outlines look wrong you re-spread and retake.**
 
 In the real overlay, counted/merged/split particles are colour-coded (v2 §4
 S10); here cyan vs magenta marks the two halves of the one touching pair the
