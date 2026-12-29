@@ -1,0 +1,16 @@
+{
+"run_id": 1, "engine": "blood-pure", "toolchain": "blood-0.0.26", "stats_version": "poc0-v1",
+"image": "/home/fed/particle-size-distribution-app/inbox-first-images/DSCF1551.JPG", "image_sha256": "aa47f86f66091905a528d069a38290e48a10f7cb495a7f9684d5aa0b6530bbc0", "w": 6240, "h": 4160, "otsu_threshold": 167,
+"crosshair_cx_px": 3131, "crosshair_cy_px": 2108, "crosshair_cleared_px": 117775,
+"um_per_px": 24.70, "scale_label": "APPROXIMATE-PERSPECTIVE", "background_box_px": 201,
+"n_accepted": 468, "n_edge_rejected": 0, "n_speck_components": 825, "n_sliver_rejected": 0, "min_area_px": 30, "cutoff_um": 152.66,
+"coverage_pct": 0.78, "clump_suspect_pct": 13.16, "db_insert_ms": 10,
+"dn10_um": 176.27, "dn50_um": 366.59, "dn90_um": 995.58, "ds50_um": 975.40,
+"dv10_um": 582.33, "dv50_um": 1149.64, "dv90_um": 1764.76,
+"d32_um": 955.47, "d43_um": 1162.89, "span_vol": 1.03,
+"fines_vol_pct_lt100": 0.00, "n_below100": 0, "oversize_vol_pct_gt1000": 65.97, "n_above1000": 46,
+"sweet_pct": 44.65, "sweet_lo_um": 919.71, "sweet_hi_um": 1437.04,
+"w60_um_coarsepeak60_v1": 775.68, "n_coarse_gt100": 468, "mode_vol_um": 1345.43,
+"kde": {"mode": "gaussian_ln_d_vol_weighted_v1", "h_ln_um": 0.153, "n_eff": 67.53, "note": "display only"},
+"image_format": "jpeg", "orientation_applied": 1, "blur_laplacian_var_downscale4": 132.34, "blur_threshold_proposed": 400.00
+}
