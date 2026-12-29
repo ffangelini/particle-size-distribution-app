@@ -11,11 +11,17 @@ Fill the stack log at the end (last section) — filename + log are the evidence
 
 - Mains power, dim room, lid flat screen-up, vents clear, stack assembled:
   screen → diffuser → air gap → matte translucent tray (tray top = focus plane).
-- **Brightness 100%:** `cat /sys/class/backlight/intel_backlight/brightness`
-  must read **600** (`max_brightness` is 600). Never dim the screen to fix
+- One command sets brightness 100% (600/600), opens the calib template
+  fullscreen, inhibits idle/sleep, and restores brightness on Ctrl-C:
+  `./setup-capture.sh calib` (or `./setup-capture.sh blank` for the blank
+  template). `--dry-run` prints the plan without changing anything;
+  `./setup-capture.sh check` is report-only. Never dim the screen to fix
   exposure — exposure is set by shutter only (below).
-- Open the PNG **fullscreen** with `eog`/`xdg-open` so it is presented at
-  actual device pixels, no window borders/chrome in frame.
+- Manual fallback if the script cannot write brightness (no sudo): set
+  `600` in `/sys/class/backlight/intel_backlight/brightness` (or
+  `brightnessctl set 100%`) and open the PNG fullscreen with
+  `eog --fullscreen template_calib_3840x2400.png` / `xdg-open`, so it is
+  presented at actual device pixels, no window borders/chrome in frame.
 
 ### ⚠ Hyprland scale=3 warning (this laptop)
 
