@@ -4,6 +4,11 @@ GH issue: https://github.com/ffangelini/particle-size-distribution-app/issues/9 
 Basis: `research/implementation-plan.md` (v2 roadmap) updated with POC-0/0.1
 results and the two real X-T30 sessions (`research/xt30-first-analysis/`).
 
+Visualization layout, terminology, photo protocol and the real-data regression
+set are locked separately for MVP in `docs/visualization-lock.md` and
+`research/dataset-manifest.json` (issue #10,
+`docs/plans/mvp-visual-lock-dataset.md`); implementation must match that lock.
+
 ## User decision (2026-12-29)
 Tape measure creates more problems (digit glyphs counted as 2.6–3.5 mm
 "particles", Dv50 false 2609 µm) than it solves → **drop tape from grounds
