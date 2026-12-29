@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/psd
+*.db
+*.db-wal
+*.db-shm
+psd-dev
+psd-rel

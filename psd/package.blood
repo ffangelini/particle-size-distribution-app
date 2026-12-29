@@ -1,0 +1,15 @@
+Package {
+    name: "psd"
+    version: "0.1.0"
+    entry: "psd.main"
+    toolchain: "0.0.26"
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

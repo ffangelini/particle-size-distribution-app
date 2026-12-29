@@ -1,0 +1,15 @@
+{
+"run_id": 1, "engine": "blood-pure", "toolchain": "blood-0.0.26", "stats_version": "poc0-v1",
+"image": "/tmp/opencode/poc0-fixture/fixture.png", "image_sha256": "f7e044771e649abbdba99fba9af6db054a9c6fdeff560dba5c18f32fe39015b6", "w": 4032, "h": 3024, "otsu_threshold": 141,
+"crosshair_cx_px": 2008, "crosshair_cy_px": 1573, "crosshair_cleared_px": 33689,
+"um_per_px": 46.70, "scale_label": "APPROXIMATE-PERSPECTIVE", "background_box_px": 201,
+"n_accepted": 332, "n_edge_rejected": 0, "n_speck_components": 911, "n_sliver_rejected": 0, "min_area_px": 30, "cutoff_um": 288.62,
+"coverage_pct": 0.76, "clump_suspect_pct": 3.36, "db_insert_ms": 3,
+"dn10_um": 316.17, "dn50_um": 534.80, "dn90_um": 1346.76, "ds50_um": 1310.26,
+"dv10_um": 912.81, "dv50_um": 1613.62, "dv90_um": 2578.76,
+"d32_um": 1388.81, "d43_um": 1691.57, "span_vol": 1.03,
+"fines_vol_pct_lt100": 0.00, "n_below100": 0, "oversize_vol_pct_gt1000": 87.11, "n_above1000": 85,
+"sweet_pct": 44.58, "sweet_lo_um": 1290.90, "sweet_hi_um": 2017.03,
+"w60_um_coarsepeak60_v1": 1066.33, "n_coarse_gt100": 332, "mode_vol_um": 1902.73,
+"kde": {"mode": "gaussian_ln_d_vol_weighted_v1", "h_ln_um": 0.157, "n_eff": 50.33, "note": "display only"}
+}
