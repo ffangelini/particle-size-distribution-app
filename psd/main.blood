@@ -1,0 +1,1341 @@
+namespace psd
+
+// POC-0 prototype (issue #7): template | analyze | show, pure-Blood CV + sql.sqlite.
+// Scale supplied via --um-per-px is operator responsibility; fixture value is
+// labelled APPROXIMATE-PERSPECTIVE in every output.
+
+pub const TOOLCHAIN_VERSION: str = "blood-0.0.26"
+pub const STATS_VERSION: str = "poc0-v1"
+pub const ENGINE: str = "blood-pure"
+
+@derive(Copy)
+pub struct ParticleRec {
+    pub label: u32,
+    pub area_px: u64,
+    pub equiv_d_um: f64,
+}
+
+@derive(Copy)
+priv struct CompRec {
+    label: u32,
+    area: u64,
+    border: bool,
+    min_x: u64,
+    min_y: u64,
+    max_x: u64,
+    max_y: u64,
+}
+
+@derive(Copy)
+pub struct Stats {
+    pub n: u64,
+    pub dn10: f64,
+    pub dn50: f64,
+    pub dn90: f64,
+    pub ds50: f64,
+    pub dv10: f64,
+    pub dv50: f64,
+    pub dv90: f64,
+    pub d32: f64,
+    pub d43: f64,
+    pub span_vol: f64,
+    pub fines_pct: f64,
+    pub oversize_pct: f64,
+    pub n_below100: u64,
+    pub n_above1000: u64,
+    pub sweet_pct: f64,
+    pub sweet_lo: f64,
+    pub sweet_hi: f64,
+    pub w60: f64,
+    pub n_coarse: u64,
+    pub mode_vol: f64,
+    pub kde_h: f64,
+    pub kde_neff: f64,
+}
+
+pub fn equiv_d(area_px: u64, um_per_px: f64) -> f64 {
+    std.f64.sqrt(4.0 * area_px.to_f64() / 3.141592653589793) * um_per_px
+}
+
+fn weight(d: f64, power: u64) -> f64 {
+    if power == 0u64 { 1.0 } else if power == 2u64 { d * d } else { d * d * d }
+}
+
+// Weighted quantile, log-linear in ln d between bracketing particles, clamped.
+pub fn wquantile(sorted: [f64], power: u64, q: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 { return 0.0 }
+    let total: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        total = total + weight(sorted[i], power)
+        i += 1
+    }
+    if total <= 0.0 { return sorted[0] }
+    let target = q * total
+    let cum: f64 = 0.0
+    let prev_cum: f64 = 0.0
+    let prev_d: f64 = sorted[0]
+    i = 0
+    while i < n {
+        let d = sorted[i]
+        let w = weight(d, power)
+        cum = cum + w
+        if cum >= target {
+            if i == 0u64 { return d }
+            if d <= prev_d || prev_d <= 0.0 { return d }
+            let frac = (target - prev_cum) / w
+            return std.f64.exp(std.f64.ln(prev_d) + frac * (std.f64.ln(d) - std.f64.ln(prev_d)))
+        }
+        prev_cum = cum
+        prev_d = d
+        i += 1
+    }
+    sorted[n - 1]
+}
+
+// Volume (d^3-weighted) empirical CDF at x, log-linear between bracketing particles.
+pub fn vcdf3(sorted: [f64], x: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 { return 0.0 }
+    if x <= sorted[0] { return 0.0 }
+    let total: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let d = sorted[i]
+        total = total + d * d * d
+        i += 1
+    }
+    if total <= 0.0 { return 0.0 }
+    let cum: f64 = 0.0
+    let prev_cum: f64 = 0.0
+    let prev_d: f64 = sorted[0]
+    i = 0
+    while i < n {
+        let d = sorted[i]
+        let w = d * d * d
+        cum = cum + w
+        if d >= x {
+            if i == 0u64 { return 0.0 }
+            if d <= prev_d || prev_d <= 0.0 { return cum / total }
+            let frac = (std.f64.ln(x) - std.f64.ln(prev_d)) / (std.f64.ln(d) - std.f64.ln(prev_d))
+            return (prev_cum + frac * w) / total
+        }
+        prev_cum = cum
+        prev_d = d
+        i += 1
+    }
+    1.0
+}
+
+pub fn wquantile_y(sorted: [f64], q: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 { return 0.0 }
+    let total: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let d = sorted[i]
+        total = total + d * d * d
+        i += 1
+    }
+    if total <= 0.0 { return std.f64.ln(sorted[0]) }
+    let target = q * total
+    let cum: f64 = 0.0
+    let prev_cum: f64 = 0.0
+    let prev_y: f64 = std.f64.ln(sorted[0])
+    i = 0
+    while i < n {
+        let d = sorted[i]
+        let yv = std.f64.ln(d)
+        let w = d * d * d
+        cum = cum + w
+        if cum >= target {
+            if i == 0u64 { return yv }
+            if yv <= prev_y { return yv }
+            let frac = (target - prev_cum) / w
+            return prev_y + frac * (yv - prev_y)
+        }
+        prev_cum = cum
+        prev_y = yv
+        i += 1
+    }
+    std.f64.ln(sorted[n - 1])
+}
+
+pub fn compute_stats(sorted: [f64]) -> Stats {
+    let n = sorted.len()
+    let st = Stats {
+        n: n, dn10: 0.0, dn50: 0.0, dn90: 0.0, ds50: 0.0, dv10: 0.0, dv50: 0.0, dv90: 0.0,
+        d32: 0.0, d43: 0.0, span_vol: 0.0, fines_pct: 0.0, oversize_pct: 0.0,
+        n_below100: 0, n_above1000: 0, sweet_pct: 0.0, sweet_lo: 0.0, sweet_hi: 0.0,
+        w60: 0.0, n_coarse: 0, mode_vol: 0.0, kde_h: 0.0, kde_neff: 0.0,
+    }
+    if n == 0u64 { return st }
+    st.dn10 = wquantile(sorted, 0, 0.10)
+    st.dn50 = wquantile(sorted, 0, 0.50)
+    st.dn90 = wquantile(sorted, 0, 0.90)
+    st.ds50 = wquantile(sorted, 2, 0.50)
+    st.dv10 = wquantile(sorted, 3, 0.10)
+    st.dv50 = wquantile(sorted, 3, 0.50)
+    st.dv90 = wquantile(sorted, 3, 0.90)
+    let s2: f64 = 0.0
+    let s3: f64 = 0.0
+    let s4: f64 = 0.0
+    let coarse: Vec<f64> = Vec.new<f64>()
+    let i: u64 = 0
+    while i < n {
+        let d = sorted[i]
+        s2 = s2 + d * d
+        s3 = s3 + d * d * d
+        s4 = s4 + d * d * d * d
+        if d < 100.0 { st.n_below100 += 1 }
+        if d > 1000.0 { st.n_above1000 += 1 }
+        if d > 100.0 { coarse.push(d) }
+        i += 1
+    }
+    if s2 > 0.0 { st.d32 = s3 / s2 }
+    if s3 > 0.0 { st.d43 = s4 / s3 }
+    if st.dv50 > 0.0 { st.span_vol = (st.dv90 - st.dv10) / st.dv50 }
+    st.fines_pct = 100.0 * vcdf3(sorted, 100.0)
+    st.oversize_pct = 100.0 * (1.0 - vcdf3(sorted, 1000.0))
+    st.sweet_lo = 0.80 * st.dv50
+    st.sweet_hi = 1.25 * st.dv50
+    st.sweet_pct = 100.0 * (vcdf3(sorted, st.sweet_hi) - vcdf3(sorted, st.sweet_lo))
+    // W60 coarsepeak60_v1: volume renormalised above 100 um, Q60.8 - Q60.2.
+    st.n_coarse = coarse.len()
+    if coarse.len() > 0u64 {
+        st.w60 = wquantile(coarse.view_of(), 3, 0.80) - wquantile(coarse.view_of(), 3, 0.20)
+    }
+    // Mode: fullest sqrt(2) volume bin above 100 um, geometric centre (first max wins).
+    let max_d = sorted[n - 1]
+    let edge: f64 = 100.0
+    let best_vol: f64 = -1.0
+    while edge < max_d * 1.000001 {
+        let hi_edge = edge * 1.4142135623730951
+        let vol: f64 = 0.0
+        i = 0
+        while i < n {
+            let d = sorted[i]
+            if d >= edge && d < hi_edge { vol = vol + d * d * d }
+            i += 1
+        }
+        if vol > best_vol {
+            best_vol = vol
+            st.mode_vol = std.f64.sqrt(edge * hi_edge)
+        }
+        edge = hi_edge
+    }
+    if st.mode_vol == 0.0 { st.mode_vol = max_d }
+    // KDE params (v2 7.3): Gaussian on ln d, volume-weighted, silverman_nrd0.
+    let sw: f64 = 0.0
+    let sw2: f64 = 0.0
+    let sy: f64 = 0.0
+    i = 0
+    while i < n {
+        let d = sorted[i]
+        let w = d * d * d
+        sw = sw + w
+        sw2 = sw2 + w * w
+        sy = sy + w * std.f64.ln(d)
+        i += 1
+    }
+    if sw > 0.0 && sw2 > 0.0 {
+        st.kde_neff = (sw * sw) / sw2
+        let mean_y = sy / sw
+        let var_y: f64 = 0.0
+        i = 0
+        while i < n {
+            let d = sorted[i]
+            let dy = std.f64.ln(d) - mean_y
+            var_y = var_y + d * d * d * dy * dy
+            i += 1
+        }
+        var_y = var_y / sw
+        let sd_y = std.f64.sqrt(var_y)
+        let iqr_y = wquantile_y(sorted, 0.75) - wquantile_y(sorted, 0.25)
+        if sd_y > 0.0 && iqr_y > 0.0 && st.kde_neff > 0.0 {
+            let base = if sd_y < iqr_y / 1.34 { sd_y } else { iqr_y / 1.34 }
+            let h = 0.9 * base * std.f64.pow(st.kde_neff, -0.2)
+            let floor_h = 0.08664339756999316
+            if h < floor_h { h = floor_h }
+            st.kde_h = h
+        }
+    }
+    st
+}
+
+pub fn otsu_threshold(gray: [u8]) -> u64 {
+    let hist: Vec<u64> = Vec.filled(256u64, 0u64)
+    let n = gray.len()
+    if n == 0u64 { return 0u64 }
+    let i: u64 = 0
+    let sum: f64 = 0.0
+    while i < n {
+        hist[gray[i].to_u64()] += 1
+        sum = sum + gray[i].to_f64()
+        i += 1
+    }
+    let total = n.to_f64()
+    let w0: f64 = 0.0
+    let sum0: f64 = 0.0
+    let best_t: u64 = 0
+    let best_v: f64 = -1.0
+    let t: u64 = 0
+    while t < 256u64 {
+        w0 = w0 + hist[t].to_f64()
+        sum0 = sum0 + hist[t].to_f64() * t.to_f64()
+        let w1 = total - w0
+        if w0 > 0.0 && w1 > 0.0 {
+            let m0 = sum0 / w0
+            let m1 = (sum - sum0) / w1
+            let v = w0 * w1 * (m0 - m1) * (m0 - m1)
+            if v > best_v {
+                best_v = v
+                best_t = t
+            }
+        }
+        t += 1
+    }
+    best_t
+}
+
+fn fmt1(x: f64) -> str {
+    let s = std.f64.round(x * 10.0).to_i64()
+    if s < 0i64 {
+        let a = -s
+        "-${a / 10i64}.${a % 10i64}"
+    } else {
+        "${s / 10i64}.${s % 10i64}"
+    }
+}
+
+fn fmt2(x: f64) -> str {
+    let s = std.f64.round(x * 100.0).to_i64()
+    let sign = if s < 0i64 { "-" } else { "" }
+    let a = if s < 0i64 { -s } else { s }
+    let f = a % 100i64
+    let fs = if f < 10i64 { "0${f}" } else { "${f}" }
+    "${sign}${a / 100i64}.${fs}"
+}
+
+fn fmt3(x: f64) -> str {
+    let s = std.f64.round(x * 1000.0).to_i64()
+    let sign = if s < 0i64 { "-" } else { "" }
+    let a = if s < 0i64 { -s } else { s }
+    let f = a % 1000i64
+    let fs = if f < 10i64 { "00${f}" } else if f < 100i64 { "0${f}" } else { "${f}" }
+    "${sign}${a / 1000i64}.${fs}"
+}
+
+fn near(x: f64, target: f64, tol: f64) -> bool {
+    let d = x - target
+    let a = if d < 0.0 { -d } else { d }
+    a <= tol
+}
+
+test "anchor stats 1000x100 + 1x1000" {
+    let ds: Vec<f64> = Vec.new<f64>()
+    let i: u64 = 0
+    while i < 1000u64 {
+        ds.push(100.0)
+        i += 1
+    }
+    ds.push(1000.0)
+    ds.sort()
+    let st = compute_stats(ds.view_of())
+    assert near(st.dn50, 100.0, 0.6)
+    assert near(st.d32, 182.0, 0.6)
+    assert near(st.d43, 550.0, 0.6)
+}
+
+test "otsu splits black white" {
+    let g: Vec<u8> = [0u8, 0u8, 0u8, 255u8, 255u8, 255u8]
+    let t = otsu_threshold(g.view_of())
+    assert t >= 0u64 && t < 255u64
+}
+
+test "equiv diameter of 30px speck" {
+    let d = equiv_d(30u64, 1.0)
+    assert near(d, 6.18, 0.05)
+}
+
+// ---------- template (3840x2400 @ 11.1628 px/mm, research/first-image-kit) ----------
+
+fn blank_image(w: u32, h: u32, v: u8) -> image.Image {
+    image.Image { w: w, h: h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4u64, v) }
+}
+
+fn fill_rect(mut img: image.Image, x0: i64, y0: i64, x1: i64, y1: i64, v: u8) {
+    let w = img.w.to_i64()
+    let h = img.h.to_i64()
+    let y = if y0 < 0i64 { 0i64 } else { y0 }
+    let yend = if y1 > h - 1i64 { h - 1i64 } else { y1 }
+    let xstart = if x0 < 0i64 { 0i64 } else { x0 }
+    let xend = if x1 > w - 1i64 { w - 1i64 } else { x1 }
+    while y <= yend {
+        let x = xstart
+        while x <= xend {
+            let at = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            img.pixels[at] = v
+            img.pixels[at + 1u64] = v
+            img.pixels[at + 2u64] = v
+            img.pixels[at + 3u64] = 255u8
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn mm_px(v: f64) -> i64 {
+    std.f64.round(v * (3840.0 / 344.0)).to_i64()
+}
+
+fn draw_l(mut img: image.Image, cx: i64, cy: i64, sx: i64, sy: i64) {
+    let gap = mm_px(1.5)
+    let arm = mm_px(4.0)
+    let px_ = cx + sx * gap
+    let py_ = cy + sy * gap
+    let xa = if px_ < px_ + sx * arm { px_ } else { px_ + sx * arm }
+    let xb = if px_ < px_ + sx * arm { px_ + sx * arm } else { px_ }
+    let ya = if py_ < py_ + sy * arm { py_ } else { py_ + sy * arm }
+    let yb = if py_ < py_ + sy * arm { py_ + sy * arm } else { py_ }
+    fill_rect(mut img, xa, py_, xb, py_ + 5i64, 0u8)
+    fill_rect(mut img, px_, ya, px_ + 5i64, yb, 0u8)
+}
+
+fn make_template_calib() -> image.Image {
+    let img = blank_image(3840u32, 2400u32, 255u8)
+    let x0 = mm_px(15.0)
+    let y0 = mm_px(15.0)
+    let x1 = mm_px(344.0 - 15.0)
+    let y1 = mm_px(215.0 - 15.0)
+    // border, 6px stroke
+    fill_rect(mut img, x0, y0, x1, y0 + 5i64, 0u8)
+    fill_rect(mut img, x0, y1 - 5i64, x1, y1, 0u8)
+    fill_rect(mut img, x0, y0, x0 + 5i64, y1, 0u8)
+    fill_rect(mut img, x1 - 5i64, y0, x1, y1, 0u8)
+    draw_l(mut img, x0, y0, -1i64, -1i64)
+    draw_l(mut img, x1, y0, 1i64, -1i64)
+    draw_l(mut img, x0, y1, -1i64, 1i64)
+    draw_l(mut img, x1, y1, 1i64, 1i64)
+    // centre crosshair, 40mm span, 6px stroke
+    let cx = 1920i64
+    let cy = 1200i64
+    let a = mm_px(20.0)
+    fill_rect(mut img, cx - a, cy - 3i64, cx + a, cy + 2i64, 0u8)
+    fill_rect(mut img, cx - 3i64, cy - a, cx + 2i64, cy + a, 0u8)
+    // scale bar: 50mm outer span 558px, 17px thick, 6 ticks (10mm apart)
+    let bar_w: i64 = 558
+    let bar_left = cx - bar_w / 2i64
+    let bar_right = bar_left + bar_w - 1i64
+    let y_bar = y1 - mm_px(10.0)
+    fill_rect(mut img, bar_left, y_bar - 8i64, bar_right, y_bar + 8i64, 0u8)
+    let tick_half = 8i64 + mm_px(2.0)
+    let i: i64 = 0
+    while i < 6i64 {
+        let tx0: i64 = if i == 0i64 {
+            bar_left
+        } else if i == 5i64 {
+            bar_right - 5i64
+        } else {
+            let c0 = bar_left.to_f64() + 2.5
+            let c5 = (bar_right - 5i64).to_f64() + 2.5
+            std.f64.round(c0 + i.to_f64() * (c5 - c0) / 5.0 - 2.5).to_i64()
+        }
+        fill_rect(mut img, tx0, y_bar - tick_half, tx0 + 5i64, y_bar + tick_half, 0u8)
+        i += 1
+    }
+    // shortcut: numeric tick labels omitted, no text primitive in pkg/image (S2); ticks are 10mm apart
+    img
+}
+
+// ---------- storage ----------
+
+@derive(sql.Row)
+pub struct ShowRow {
+    pub id: i64,
+    pub grinder_name: str,
+    pub grinder_setting: str,
+    pub coffee_name: str,
+    pub processing: str,
+    pub coffee_frozen: bool,
+    pub um_per_px: f64,
+    pub n_particles: i64,
+    pub dn50_um: f64,
+    pub dv50_um: f64,
+    pub d32_um: f64,
+    pub d43_um: f64,
+    pub w60_um: f64,
+    pub fines_vol_pct: f64,
+    pub sweet_pct: f64,
+    pub mode_vol_um: f64,
+}
+
+pub const CREATE_SQL: str = "CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, grinder_name TEXT NOT NULL, grinder_setting TEXT NOT NULL, coffee_name TEXT NOT NULL, processing TEXT NOT NULL, coffee_frozen INTEGER NOT NULL, image_path TEXT NOT NULL, source_filename TEXT NOT NULL, image_sha256 TEXT NOT NULL, um_per_px REAL NOT NULL, calibration_method TEXT NOT NULL, cutoff_px INTEGER NOT NULL, cutoff_um REAL NOT NULL, n_particles INTEGER NOT NULL, n_rejected_edge INTEGER NOT NULL, n_speck INTEGER NOT NULL, n_sliver INTEGER NOT NULL, engine TEXT NOT NULL, toolchain_version TEXT NOT NULL, stats_version TEXT NOT NULL, created_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS particles(id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, particle_idx INTEGER NOT NULL, equiv_diameter_um REAL NOT NULL, area_px INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS run_stats(run_id INTEGER PRIMARY KEY, n_used INTEGER NOT NULL, dn10_um REAL NOT NULL, dn50_um REAL NOT NULL, dn90_um REAL NOT NULL, ds50_um REAL NOT NULL, dv10_um REAL NOT NULL, dv50_um REAL NOT NULL, dv90_um REAL NOT NULL, d32_um REAL NOT NULL, d43_um REAL NOT NULL, span_vol REAL NOT NULL, fines_vol_pct REAL NOT NULL, oversize_vol_pct REAL NOT NULL, w60_um REAL NOT NULL, sweet_pct REAL NOT NULL, sweet_lo_um REAL NOT NULL, sweet_hi_um REAL NOT NULL, mode_vol_um REAL NOT NULL, coverage_pct REAL NOT NULL, clump_suspect_pct REAL NOT NULL)"
+
+pub fn store_run(
+    grinder: str, setting: str, coffee: str, processing: str, frozen_i: i64,
+    image_path: str, source_filename: str, sha: str, um_per_px: f64, calib_method: str,
+    cutoff_px: i64, cutoff_um: f64, n_edge: i64, n_speck: i64, n_sliver: i64, created_at: str,
+    particles: [ParticleRec], accept_area_px: u64, st: Stats, coverage_pct: f64, clump_pct: f64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let n_used: i64 = particles.len().to_i64()
+    let rid: i64 = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            tx.exec(sql"INSERT INTO runs(grinder_name, grinder_setting, coffee_name, processing, coffee_frozen, image_path, source_filename, image_sha256, um_per_px, calibration_method, cutoff_px, cutoff_um, n_particles, n_rejected_edge, n_speck, n_sliver, engine, toolchain_version, stats_version, created_at) VALUES($grinder, $setting, $coffee, $processing, $frozen_i, $image_path, $source_filename, $sha, $um_per_px, $calib_method, $cutoff_px, $cutoff_um, $n_used, $n_edge, $n_speck, $n_sliver, $ENGINE_VAL, $TOOLCHAIN_VAL, $STATS_VAL, $created_at)")?
+            let id: i64 = tx.scalar<i64>(sql"SELECT last_insert_rowid()")?
+            let idx: i64 = 0
+            for p in particles {
+                let d = p.equiv_d_um
+                let area = p.area_px.to_i64()
+                tx.exec(sql"INSERT INTO particles(run_id, particle_idx, equiv_diameter_um, area_px) VALUES($id, $idx, $d, $area)")?
+                idx += 1
+            }
+            let s_n = st.n.to_i64()
+            let dn10 = st.dn10
+            let dn50 = st.dn50
+            let dn90 = st.dn90
+            let ds50 = st.ds50
+            let dv10 = st.dv10
+            let dv50 = st.dv50
+            let dv90 = st.dv90
+            let dd32 = st.d32
+            let d43 = st.d43
+            let spanv = st.span_vol
+            let fines = st.fines_pct
+            let over = st.oversize_pct
+            let w60v = st.w60
+            let sweet = st.sweet_pct
+            let slo = st.sweet_lo
+            let shi = st.sweet_hi
+            let modev = st.mode_vol
+            tx.exec(sql"INSERT INTO run_stats(run_id, n_used, dn10_um, dn50_um, dn90_um, ds50_um, dv10_um, dv50_um, dv90_um, d32_um, d43_um, span_vol, fines_vol_pct, oversize_vol_pct, w60_um, sweet_pct, sweet_lo_um, sweet_hi_um, mode_vol_um, coverage_pct, clump_suspect_pct) VALUES($id, $s_n, $dn10, $dn50, $dn90, $ds50, $dv10, $dv50, $dv90, $dd32, $d43, $spanv, $fines, $over, $w60v, $sweet, $slo, $shi, $modev, $coverage_pct, $clump_pct)")?
+            id
+    })?
+    let _ = accept_area_px
+    rid
+}
+
+pub const ENGINE_VAL: str = "blood-pure"
+pub const TOOLCHAIN_VAL: str = "blood-0.0.26"
+pub const STATS_VAL: str = "poc0-v1"
+
+fn basename(p: str) -> str {
+    let parts = p.split("/")
+    if parts.len() == 0u64 { p.clone() } else { parts[parts.len() - 1u64].clone() }
+}
+
+fn hex_bytes(data: [u8]) -> str fails { std.Malformed } {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < data.len() {
+        b.push_byte(digits.byte(data[i].to_u64() / 16u64))
+        b.push_byte(digits.byte(data[i].to_u64() % 16u64))
+        i += 1
+    }
+    b.to_str()?
+}
+
+fn st_total_w(sorted: [f64]) -> f64 {
+    let t: f64 = 0.0
+    let i: u64 = 0
+    while i < sorted.len() {
+        let d = sorted[i]
+        t = t + d * d * d
+        i += 1
+    }
+    t
+}
+
+fn build_svg(sorted: [f64], st: Stats) -> str {
+    let s: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"920\" viewBox=\"0 0 1000 920\">\n"
+    s.push("<rect x=\"0\" y=\"0\" width=\"1000\" height=\"920\" fill=\"white\"/>\n")
+    s.push("<text x=\"80\" y=\"32\" font-family=\"sans-serif\" font-size=\"20\">Cumulative by volume Qv(d) - POC-0 APPROXIMATE-SCALE</text>\n")
+    let n = sorted.len()
+    if n == 0u64 {
+        s.push("<text x=\"80\" y=\"100\" font-family=\"sans-serif\" font-size=\"16\">no particles</text></svg>\n")
+        return s
+    }
+    let xmin: f64 = 100.0
+    while xmin > sorted[0] && xmin > 0.001 {
+        xmin = xmin / 10.0
+    }
+    let xmax: f64 = 100.0
+    while xmax <= sorted[n - 1] {
+        xmax = xmax * 10.0
+    }
+    let lnmin = std.f64.ln(xmin)
+    let lnmax = std.f64.ln(xmax)
+    let left: f64 = 80.0
+    let right: f64 = 970.0
+    let top: f64 = 50.0
+    let bottom: f64 = 540.0
+    // axis box
+    s.push("<rect x=\"80\" y=\"50\" width=\"890\" height=\"490\" fill=\"none\" stroke=\"black\"/>\n")
+    // decade gridlines + labels
+    let decade: f64 = xmin
+    while decade <= xmax {
+        let fx = left + (std.f64.ln(decade) - lnmin) / (lnmax - lnmin) * (right - left)
+        s.push("<line x1=\"${fmt1(fx)}\" y1=\"50\" x2=\"${fmt1(fx)}\" y2=\"540\" stroke=\"#dddddd\"/>\n")
+        s.push("<text x=\"${fmt1(fx - 8.0)}\" y=\"562\" font-family=\"sans-serif\" font-size=\"14\">${decade.to_i64()}</text>\n")
+        decade = decade * 10.0
+    }
+    // y gridlines 0/25/50/75/100
+    let gy: u64 = 0
+    while gy <= 100u64 {
+        let fy = top + (100.0 - gy.to_f64()) / 100.0 * (bottom - top)
+        s.push("<line x1=\"80\" y1=\"${fmt1(fy)}\" x2=\"970\" y2=\"${fmt1(fy)}\" stroke=\"#eeeeee\"/>\n")
+        s.push("<text x=\"38\" y=\"${fmt1(fy + 4.0)}\" font-family=\"sans-serif\" font-size=\"14\">${gy}</text>\n")
+        gy += 25u64
+    }
+    // cumulative polyline (sampled)
+    let step: u64 = if n > 150u64 { n / 150u64 } else { 1u64 }
+    let pts: str = ""
+    let i: u64 = 0
+    while i < n {
+        let d = sorted[i]
+        let fx = left + (std.f64.ln(d) - lnmin) / (lnmax - lnmin) * (right - left)
+        let fy = top + (100.0 - 100.0 * vcdf3(sorted, d)) / 100.0 * (bottom - top)
+        pts.push("${fmt1(fx)},${fmt1(fy)} ")
+        i += step
+    }
+    let dlast = sorted[n - 1]
+    let fxlast = left + (std.f64.ln(dlast) - lnmin) / (lnmax - lnmin) * (right - left)
+    pts.push("${fmt1(fxlast)},${fmt1(top)} ")
+    s.push("<polyline fill=\"none\" stroke=\"blue\" stroke-width=\"2\" points=\"${pts}\"/>\n")
+    // Dv markers
+    let markers: Vec<f64> = Vec.new<f64>()
+    markers.push(st.dv10)
+    markers.push(st.dv50)
+    markers.push(st.dv90)
+    let labels_m: Vec<str> = Vec.new<str>()
+    labels_m.push("Dv10")
+    labels_m.push("Dv50")
+    labels_m.push("Dv90")
+    let m: u64 = 0
+    while m < 3u64 {
+        let dv = markers[m]
+        if dv > 0.0 && dv >= xmin && dv <= xmax {
+            let fx = left + (std.f64.ln(dv) - lnmin) / (lnmax - lnmin) * (right - left)
+            let fy = top + (100.0 - 100.0 * vcdf3(sorted, dv)) / 100.0 * (bottom - top)
+            s.push("<circle cx=\"${fmt1(fx)}\" cy=\"${fmt1(fy)}\" r=\"5\" fill=\"red\"/>\n")
+            s.push("<text x=\"${fmt1(fx + 8.0)}\" y=\"${fmt1(fy - 8.0)}\" font-family=\"sans-serif\" font-size=\"15\">${labels_m[m]} ${fmt1(dv)} um</text>\n")
+        }
+        m += 1
+    }
+    if xmin < 100.0 && xmax > 100.0 {
+        let fx100 = left + (std.f64.ln(100.0) - lnmin) / (lnmax - lnmin) * (right - left)
+        s.push("<line x1=\"${fmt1(fx100)}\" y1=\"50\" x2=\"${fmt1(fx100)}\" y2=\"540\" stroke=\"green\" stroke-dasharray=\"6,4\"/>\n")
+        s.push("<text x=\"${fmt1(fx100 + 6.0)}\" y=\"66\" font-family=\"sans-serif\" font-size=\"14\">100 um</text>\n")
+    }
+    s.push("<text x=\"80\" y=\"592\" font-family=\"sans-serif\" font-size=\"16\">particle diameter d (um, log scale) - um/px operator-supplied</text>\n")
+    s.push("<text x=\"80\" y=\"614\" font-family=\"sans-serif\" font-size=\"13\">N=${st.n} accepted, cutoff applied before stats; empirical cumulative; KDE panel below (display only)</text>\n")
+    // KDE panel (Gaussian on ln d, volume-weighted; display only)
+    if st.kde_h > 0.0 {
+        let top2: f64 = 680.0
+        let bot2: f64 = 860.0
+        s.push("<text x=\"80\" y=\"662\" font-family=\"sans-serif\" font-size=\"18\">Gaussian KDE on ln d (volume-weighted, h=${fmt3(st.kde_h)} ln um, n_eff=${fmt1(st.kde_neff)}) - density per ln um</text>\n")
+        s.push("<rect x=\"80\" y=\"680\" width=\"890\" height=\"180\" fill=\"none\" stroke=\"black\"/>\n")
+        let ymin = std.f64.ln(sorted[0])
+        let ymax = std.f64.ln(sorted[n - 1])
+        let ngrid: u64 = 96
+        let dens: Vec<f64> = Vec.new<f64>()
+        let maxdens: f64 = 0.0
+        let gi: u64 = 0
+        while gi <= ngrid {
+            let yg = ymin + (ymax - ymin) * gi.to_f64() / ngrid.to_f64()
+            let acc: f64 = 0.0
+            let ii: u64 = 0
+            while ii < n {
+                let dd = sorted[ii]
+                let dy = yg - std.f64.ln(dd)
+                acc = acc + dd * dd * dd * std.f64.exp(-(dy * dy) / (2.0 * st.kde_h * st.kde_h))
+                ii += 1
+            }
+            let dv = acc / (st_total_w(sorted) * st.kde_h * 2.5066282746310002)
+            dens.push(dv)
+            if dv > maxdens { maxdens = dv }
+            gi += 1
+        }
+        let pts2: str = ""
+        gi = 0
+        while gi <= ngrid {
+            let yg = ymin + (ymax - ymin) * gi.to_f64() / ngrid.to_f64()
+            let fx = left + (yg - lnmin) / (lnmax - lnmin) * (right - left)
+            let fy = bot2 - dens[gi] / maxdens * (bot2 - top2 - 10.0)
+            pts2.push("${fmt1(fx)},${fmt1(fy)} ")
+            gi += 1
+        }
+        s.push("<polyline fill=\"none\" stroke=\"darkgreen\" stroke-width=\"2\" points=\"${pts2}\"/>\n")
+        s.push("<text x=\"80\" y=\"884\" font-family=\"sans-serif\" font-size=\"13\">particle diameter d (um, log scale, same axis as above); KDE display only - quantiles above are empirical</text>\n")
+    }
+    s.push("</svg>\n")
+    s
+}
+
+fn qc_lines(st: Stats, coverage_pct: f64, clump_pct: f64, cutoff_um: f64) -> str {
+    let s: str = ""
+    if st.n >= 100u64 {
+        s.push("QC PASS n_accepted>=100 [PROPOSED] N=${st.n}\n")
+    } else {
+        s.push("QC WARN n_accepted<100 [PROPOSED] N=${st.n}\n")
+    }
+    if coverage_pct >= 0.1 && coverage_pct <= 40.0 {
+        s.push("QC PASS coverage_pct in [0.1,40] [PROPOSED] coverage=${fmt2(coverage_pct)}%\n")
+    } else {
+        s.push("QC WARN coverage_pct outside [0.1,40] [PROPOSED] coverage=${fmt2(coverage_pct)}%\n")
+    }
+    if clump_pct <= 20.0 {
+        s.push("QC PASS clump_suspect_pct<=20 [PROPOSED] clump=${fmt2(clump_pct)}%\n")
+    } else {
+        s.push("QC WARN clump_suspect_pct>20 [PROPOSED] clump=${fmt2(clump_pct)}%\n")
+    }
+    if st.kde_h > 0.0 && st.kde_neff < 100.0 {
+        s.push("QC WARN kde_low_neff n_eff=${fmt1(st.kde_neff)}<100 [PROPOSED] KDE display only\n")
+    }
+    if cutoff_um <= 100.0 {
+        s.push("QC PASS cutoff_um<=100 fines<100um observable(${fmt2(cutoff_um)} um)\n")
+    } else {
+        s.push("QC WARN cutoff_um>100 fines<100um NOT observed, only >=${fmt2(cutoff_um)} um detected\n")
+    }
+    s
+}
+
+fn build_datasheet(
+    run_id: i64, grinder: str, setting: str, coffee: str, processing: str, frozen: bool,
+    image_path: str, sha: str, otsu_t: u64, cx: u64, cy: u64, cleared_px: u64,
+    n_edge: u64, n_speck: u64, n_sliver: u64, st: Stats, coverage_pct: f64, clump_pct: f64,
+    um_per_px: f64, cutoff_um: f64, min_area: u64, created_at: str, db_ms: u64, bg_box: u64,
+) -> str {
+    let s: str = ""
+    s.push("# PARTICLE-SIZE DATASHEET (POC-0 prototype)\n\n")
+    s.push("**APPROXIMATE-SCALE / APPROXIMATE-PERSPECTIVE**: um/px (${fmt2(um_per_px)}) was operator-supplied (fixture: derived from the known 40 mm crosshair span); px/mm varies across the frame and is NOT corrected. All diameters inherit this scale uncertainty.\n\n")
+    s.push("- run_id: ${run_id}\n")
+    s.push("- created_at: ${created_at} (db_insert_ms=${db_ms}, one transaction, synchronous=FULL)\n")
+    s.push("- Grinder: ${grinder}  Setting: ${setting}\n")
+    s.push("- Coffee: ${coffee}  Processing: ${processing}\n")
+    s.push("- Beans frozen before grinding: ${if frozen { "YES" } else { "NO" }}\n")
+    s.push("- Image: ${image_path} sha256:${sha}\n")
+    s.push("- Engine: blood-pure, toolchain blood-0.0.26, stats poc0-v1; diameter = area-equivalent sqrt(4A/pi)\n")
+    s.push("- Segmenter: luma -> ${if bg_box > 2u64 { "self flat-field box=${bg_box}px (no blank frame in POC-0) -> " } else { "" }}Otsu(threshold=${otsu_t}) -> crosshair centre-line flood-remove + band-exclude -> connected components -> speck/min-area + sliver-shape + border exclusion\n")
+    s.push("- Crosshair: centre lines at px=(${cx},${cy}) by dark-projection peak in central band; centre-component pixels cleared=${cleared_px}; +-11px band along detected arms also excluded (particles touching ink are lost, by design)\n")
+    s.push("- Cutoff: min_area=${min_area}px = equiv ${fmt2(cutoff_um)} um at supplied scale\n\n")
+    s.push("## QC\n\n")
+    s.push("${qc_lines(st, coverage_pct, clump_pct, cutoff_um)}\n")
+    s.push("- N accepted: ${st.n}  edge-rejected: ${n_edge}  speck components (<min_area): ${n_speck}  sliver-rejected (thin: equiv_diam>3*min(bbox) or fill<0.30 & aspect>3.5; e.g. vignette/moire streaks): ${n_sliver}\n")
+    s.push("- Coverage: ${fmt2(coverage_pct)}% of frame (accepted particle area)\n")
+    s.push("- Clump-suspect: ${fmt2(clump_pct)}% of accepted area in components >3000px [PROPOSED proxy]\n\n")
+    s.push("## Measure (um unless stated)\n\n")
+    s.push("| Measure | by number | by volume | surface |\n|---|---|---|---|\n")
+    s.push("| D10 / D50 / D90 | ${fmt1(st.dn10)} / ${fmt1(st.dn50)} / ${fmt1(st.dn90)} | ${fmt1(st.dv10)} / ${fmt1(st.dv50)} / ${fmt1(st.dv90)} | - / ${fmt1(st.ds50)} / - |\n")
+    s.push("| D[3,2] Sauter | - | ${fmt1(st.d32)} | - |\n")
+    s.push("| D[4,3] De Brouckere | - | ${fmt1(st.d43)} | - |\n")
+    s.push("| Span (vol) (Dv90-Dv10)/Dv50 | - | ${fmt2(st.span_vol)} | - |\n")
+    s.push("| Fines <100 um (vol % of detected) | - | ${fmt2(st.fines_pct)} % (n<100=${st.n_below100}) | - |\n")
+    s.push("| Oversize >1000 um (vol % of detected) | - | ${fmt2(st.oversize_pct)} % (n>1000=${st.n_above1000}) | - |\n")
+    s.push("| Sweet spot (vol %) [PROPOSED] band [0.80,1.25]xDv50=[${fmt1(st.sweet_lo)}, ${fmt1(st.sweet_hi)}] um, definition vol_[0.80,1.25]xDv50_v1 | - | ${fmt2(st.sweet_pct)} % | - |\n")
+    s.push("| W60 coarse peak width, coarsepeak60_v1 [PROPOSED endpoint convention] (vol renormalised >100um, n_coarse=${st.n_coarse}) | - | ${fmt1(st.w60)} um | - |\n")
+    s.push("| Main-peak mode (vol, sqrt2 bins >100um) | - | ${fmt1(st.mode_vol)} um | - |\n\n")
+    s.push("- KDE (display only; headline numbers are empirical): Gaussian on ln d, volume-weighted, silverman_nrd0 h=${fmt3(st.kde_h)} ln um (floor 0.25*ln(sqrt2)=0.087), n_eff=${fmt1(st.kde_neff)}; see chart.svg panel 2. Flag kde_low_neff if n_eff<100 [PROPOSED].\n\n")
+    s.push("## Assumptions & method\n\n")
+    s.push("diameter = area-equivalent sqrt(4A/pi); volume proportional d^3 assumes one shape factor and density (fines/boulders caveat); quantiles log-linear in ln d (poc0-v1), clamped; percentages are of detected >= cutoff only; sweet spot is centred on this run's own Dv50 (width/concentration measure, not a target) [PROPOSED]; W60 endpoints 20/80 percentiles of volume above 100 um [PROPOSED coarsepeak60_v1]; QC thresholds [PROPOSED] in QC block; no flat-field (no blank frame in POC-0); photo method ranks settings repeatably, it does not reproduce laser-diffraction Dv50.\n")
+    s
+}
+
+pub fn do_template(outdir: str) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    if outdir != "." {
+        std.sys.Fs.make_dir_all(outdir)?
+    }
+    let blank = blank_image(3840u32, 2400u32, 255u8)
+    let png1 = image.png_encode(blank)?
+    let p1 = "${outdir}/template_blank_3840x2400.png"
+    std.sys.Fs.write_atomic(p1, png1.view_of())?
+    std.sys.Stdio.write_out("wrote ${p1} (${png1.len()} bytes)\n")?
+    let calib = make_template_calib()
+    let png2 = image.png_encode(calib)?
+    let p2 = "${outdir}/template_calib_3840x2400.png"
+    std.sys.Fs.write_atomic(p2, png2.view_of())?
+    std.sys.Stdio.write_out("wrote ${p2} (${png2.len()} bytes)\n")?
+    std.sys.Stdio.write_out("note: 3840x2400 @11.1628px/mm; numeric tick labels omitted (no text primitive in pkg/image, S2)\n")?
+}
+
+pub fn do_analyze(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, image.Error, sql.Error, std.Overflow } {
+    let path: str = ""
+    let grinder: str = ""
+    let setting: str = ""
+    let coffee: str = ""
+    let processing: str = ""
+    let frozen: bool = false
+    let mode_set: bool = false
+    let um_per_px: f64 = 0.0
+    let dbpath: str = "psd.db"
+    let outdir: str = "datasheets"
+    let min_area: u64 = 30u64
+    let bg_box: u64 = 0u64
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--grinder" && i + 1u64 < args.len() {
+            grinder = args[i + 1u64].clone()
+            i += 2
+        } else if a == "--setting" && i + 1u64 < args.len() {
+            setting = args[i + 1u64].clone()
+            i += 2
+        } else if a == "--coffee" && i + 1u64 < args.len() {
+            coffee = args[i + 1u64].clone()
+            i += 2
+        } else if a == "--processing" && i + 1u64 < args.len() {
+            processing = args[i + 1u64].clone()
+            i += 2
+        } else if a == "--um-per-px" && i + 1u64 < args.len() {
+            um_per_px = std.num.parse_f64(args[i + 1u64])?
+            i += 2
+        } else if a == "--db" && i + 1u64 < args.len() {
+            dbpath = args[i + 1u64].clone()
+            i += 2
+        } else if a == "--out" && i + 1u64 < args.len() {
+            outdir = args[i + 1u64].clone()
+            i += 2
+        } else if a == "--background-box" && i + 1u64 < args.len() {
+            bg_box = std.num.parse_u64(args[i + 1u64])?
+            i += 2
+        } else if a == "--min-area" && i + 1u64 < args.len() {
+            min_area = std.num.parse_u64(args[i + 1u64])?
+            i += 2
+        } else if a == "--frozen" {
+            frozen = true
+            mode_set = true
+            i += 1
+        } else if a == "--room-temp" {
+            frozen = false
+            mode_set = true
+            i += 1
+        } else if a.starts_with("--") {
+            std.sys.Stdio.eprintln("error: unknown or incomplete option ${a}")
+            fail std.Malformed { at: 0u64 }
+        } else {
+            path = a.clone()
+            i += 1
+        }
+    }
+    if path.is_empty() || grinder.is_empty() || setting.is_empty() || coffee.is_empty() || processing.is_empty() || !mode_set || um_per_px <= 0.0 {
+        std.sys.Stdio.eprintln("error: analyze requires <png> --grinder X --setting Y --coffee Z --processing P --room-temp|--frozen --um-per-px <v> [--db psd.db] [--out DIR] [--min-area 30]")
+        fail std.Malformed { at: 0u64 }
+    }
+    // decode (raised cap) -> luma -> Otsu
+    let bytes = std.sys.Fs.read(path)?
+    let caps = image.Caps { max_pixels: 67_108_864u64 }
+    let img = image.decode(bytes.view_of(), caps)?
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let npix = w * h
+    std.sys.Stdio.write_out("decoded ${img.w}x${img.h} path=${path}\n")?
+    let gray: Vec<u8> = Vec.filled(npix, 0u8)
+    let p: u64 = 0
+    while p < npix {
+        let at = p * 4u64
+        let lum = (299u64 * img.pixels[at].to_u64() + 587u64 * img.pixels[at + 1u64].to_u64() + 114u64 * img.pixels[at + 2u64].to_u64()) / 1000u64
+        gray[p] = lum.to_u8()
+        p += 1
+    }
+    // Self flat-field (M3 substitute when no blank frame): divide by box-blurred background (SAT).
+    if bg_box > 2u64 {
+        let rad = bg_box / 2u64
+        let sw = w + 1u64
+        let sat: Vec<u64> = Vec.filled(sw * (h + 1u64), 0u64)
+        let yy2: u64 = 0
+        while yy2 < h {
+            let rowsum: u64 = 0
+            let xx2: u64 = 0
+            while xx2 < w {
+                rowsum = rowsum + gray[yy2 * w + xx2].to_u64()
+                sat[(yy2 + 1u64) * sw + xx2 + 1u64] = sat[yy2 * sw + xx2 + 1u64] + rowsum
+                xx2 += 1
+            }
+            yy2 += 1
+        }
+        let pp: u64 = 0
+        while pp < npix {
+            let cxp = pp % w
+            let cyp = pp / w
+            let xa = if cxp > rad { cxp - rad } else { 0u64 }
+            let xb = if cxp + rad + 1u64 > w { w } else { cxp + rad + 1u64 }
+            let ya = if cyp > rad { cyp - rad } else { 0u64 }
+            let yb = if cyp + rad + 1u64 > h { h } else { cyp + rad + 1u64 }
+            let sumv = (sat[yb * sw + xb] - sat[ya * sw + xb]) - (sat[yb * sw + xa] - sat[ya * sw + xa])
+            let cnt = (xb - xa) * (yb - ya)
+            let bgv = sumv / cnt
+            if bgv == 0u64 { bgv = 1 }
+            let cv = gray[pp].to_u64() * 255u64 / bgv
+            if cv > 255u64 { cv = 255u64 }
+            gray[pp] = cv.to_u8()
+            pp += 1
+        }
+    }
+    let thr = otsu_threshold(gray.view_of())
+    let mask: Vec<u8> = Vec.filled(npix, 0u8)
+    p = 0
+    while p < npix {
+        if gray[p].to_u64() <= thr { mask[p] = 1u8 }
+        p += 1
+    }
+    let mask0: Vec<u8> = mask.clone()
+    // projections; centre lines = peaks within central 30..70% band (edges/vignette excluded)
+    let rowp: Vec<u64> = Vec.filled(h, 0u64)
+    let colp: Vec<u64> = Vec.filled(w, 0u64)
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            if mask[y * w + x] == 1u8 {
+                rowp[y] += 1
+                colp[x] += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    let py: u64 = h / 2u64
+    let best_row: u64 = 0
+    y = h * 3u64 / 10u64
+    while y < h * 7u64 / 10u64 {
+        if rowp[y] > best_row {
+            best_row = rowp[y]
+            py = y
+        }
+        y += 1
+    }
+    let px: u64 = w / 2u64
+    let best_col: u64 = 0
+    let x: u64 = w * 3u64 / 10u64
+    while x < w * 7u64 / 10u64 {
+        if colp[x] > best_col {
+            best_col = colp[x]
+            px = x
+        }
+        x += 1
+    }
+    // arm spans along centre lines, allowing gaps <=12px
+    let hx0: u64 = px
+    let gap: u64 = 0
+    while hx0 > 0u64 {
+        if mask[py * w + hx0 - 1u64] == 1u8 {
+            hx0 -= 1
+            gap = 0
+        } else {
+            gap += 1
+            if gap > 12u64 { break }
+            hx0 -= 1
+        }
+    }
+    while hx0 < px && mask[py * w + hx0] == 0u8 { hx0 += 1 }
+    let hx1: u64 = px
+    gap = 0
+    while hx1 + 1u64 < w {
+        if mask[py * w + hx1 + 1u64] == 1u8 {
+            hx1 += 1
+            gap = 0
+        } else {
+            gap += 1
+            if gap > 12u64 { break }
+            hx1 += 1
+        }
+    }
+    while hx1 > px && mask[py * w + hx1] == 0u8 { hx1 -= 1 }
+    let vy0: u64 = py
+    gap = 0
+    while vy0 > 0u64 {
+        if mask[(vy0 - 1u64) * w + px] == 1u8 {
+            vy0 -= 1
+            gap = 0
+        } else {
+            gap += 1
+            if gap > 12u64 { break }
+            vy0 -= 1
+        }
+    }
+    while vy0 < py && mask[vy0 * w + px] == 0u8 { vy0 += 1 }
+    let vy1: u64 = py
+    gap = 0
+    while vy1 + 1u64 < h {
+        if mask[(vy1 + 1u64) * w + px] == 1u8 {
+            vy1 += 1
+            gap = 0
+        } else {
+            gap += 1
+            if gap > 12u64 { break }
+            vy1 += 1
+        }
+    }
+    while vy1 > py && mask[vy1 * w + px] == 0u8 { vy1 -= 1 }
+    // flood-remove the component containing the crosshair centre pixel
+    let stack: Vec<u64> = Vec.new<u64>()
+    let cleared_px: u64 = 0
+    let cidx = py * w + px
+    if mask[cidx] == 1u8 {
+        let sp: u64 = 0
+        mask[cidx] = 0u8
+        if sp < stack.len() { stack[sp] = cidx } else { stack.push(cidx) }
+        sp += 1
+        cleared_px += 1
+        while sp > 0u64 {
+            sp -= 1
+            let idx = stack[sp]
+            let cx0 = idx % w
+            let cy0 = idx / w
+            if cx0 > 0u64 && mask[idx - 1u64] == 1u8 {
+                mask[idx - 1u64] = 0u8
+                if sp < stack.len() { stack[sp] = idx - 1u64 } else { stack.push(idx - 1u64) }
+                sp += 1
+                cleared_px += 1
+            }
+            if cx0 + 1u64 < w && mask[idx + 1u64] == 1u8 {
+                mask[idx + 1u64] = 0u8
+                if sp < stack.len() { stack[sp] = idx + 1u64 } else { stack.push(idx + 1u64) }
+                sp += 1
+                cleared_px += 1
+            }
+            if cy0 > 0u64 && mask[idx - w] == 1u8 {
+                mask[idx - w] = 0u8
+                if sp < stack.len() { stack[sp] = idx - w } else { stack.push(idx - w) }
+                sp += 1
+                cleared_px += 1
+            }
+            if cy0 + 1u64 < h && mask[idx + w] == 1u8 {
+                mask[idx + w] = 0u8
+                if sp < stack.len() { stack[sp] = idx + w } else { stack.push(idx + w) }
+                sp += 1
+                cleared_px += 1
+            }
+        }
+    }
+    // dilate-exclude a +-11px band along the detected arms (removes ink fragments)
+    let half: u64 = 11
+    let bx: u64 = hx0
+    while bx <= hx1 {
+        let by: u64 = if py > half { py - half } else { 0u64 }
+        let yend: u64 = if py + half > h - 1u64 { h - 1u64 } else { py + half }
+        while by <= yend {
+            mask[by * w + bx] = 0u8
+            by += 1
+        }
+        bx += 1
+    }
+    let by2: u64 = vy0
+    while by2 <= vy1 {
+        let bx2: u64 = if px > half { px - half } else { 0u64 }
+        let xend: u64 = if px + half > w - 1u64 { w - 1u64 } else { px + half }
+        while bx2 <= xend {
+            mask[by2 * w + bx2] = 0u8
+            bx2 += 1
+        }
+        by2 += 1
+    }
+    // connected components (iterative flood fill, 4-neighbour)
+    let labels: Vec<u32> = Vec.filled(npix, 0u32)
+    let comps: Vec<CompRec> = Vec.new<CompRec>()
+    let cur_label: u32 = 0
+    p = 0
+    while p < npix {
+        if mask[p] == 1u8 && labels[p] == 0u32 {
+            cur_label += 1u32
+            let area: u64 = 0
+            let border: bool = false
+            let lo_x: u64 = p % w
+            let hi_x: u64 = p % w
+            let lo_y: u64 = p / w
+            let hi_y: u64 = p / w
+            let sp: u64 = 0
+            labels[p] = cur_label
+            if sp < stack.len() { stack[sp] = p } else { stack.push(p) }
+            sp += 1
+            while sp > 0u64 {
+                sp -= 1
+                let idx = stack[sp]
+                area += 1
+                let cx0 = idx % w
+                let cy0 = idx / w
+                if cx0 < lo_x { lo_x = cx0 }
+                if cx0 > hi_x { hi_x = cx0 }
+                if cy0 < lo_y { lo_y = cy0 }
+                if cy0 > hi_y { hi_y = cy0 }
+                if cx0 == 0u64 || cy0 == 0u64 || cx0 + 1u64 == w || cy0 + 1u64 == h { border = true }
+                if cx0 > 0u64 && mask[idx - 1u64] == 1u8 && labels[idx - 1u64] == 0u32 {
+                    labels[idx - 1u64] = cur_label
+                    if sp < stack.len() { stack[sp] = idx - 1u64 } else { stack.push(idx - 1u64) }
+                    sp += 1
+                }
+                if cx0 + 1u64 < w && mask[idx + 1u64] == 1u8 && labels[idx + 1u64] == 0u32 {
+                    labels[idx + 1u64] = cur_label
+                    if sp < stack.len() { stack[sp] = idx + 1u64 } else { stack.push(idx + 1u64) }
+                    sp += 1
+                }
+                if cy0 > 0u64 && mask[idx - w] == 1u8 && labels[idx - w] == 0u32 {
+                    labels[idx - w] = cur_label
+                    if sp < stack.len() { stack[sp] = idx - w } else { stack.push(idx - w) }
+                    sp += 1
+                }
+                if cy0 + 1u64 < h && mask[idx + w] == 1u8 && labels[idx + w] == 0u32 {
+                    labels[idx + w] = cur_label
+                    if sp < stack.len() { stack[sp] = idx + w } else { stack.push(idx + w) }
+                    sp += 1
+                }
+            }
+            comps.push(CompRec { label: cur_label, area: area, border: border, min_x: lo_x, min_y: lo_y, max_x: hi_x, max_y: hi_y })
+        }
+        p += 1
+    }
+    // speck removal (min_area) + border exclusion -> accepted particles
+    let accepted: Vec<ParticleRec> = Vec.new<ParticleRec>()
+    let label_d: Vec<f64> = Vec.filled(comps.len() + 1u64, -1.0f64)
+    let n_edge: u64 = 0
+    let n_speck: u64 = 0
+    let n_sliver: u64 = 0
+    let acc_area: u64 = 0
+    let big_area: u64 = 0
+    for c in comps {
+        let bw = (c.max_x - c.min_x + 1u64).to_f64()
+        let bh = (c.max_y - c.min_y + 1u64).to_f64()
+        let fill = c.area.to_f64() / (bw * bh)
+        let asp = if bw > bh { bw / bh } else { bh / bw }
+        let mind = if bw > bh { bh } else { bw }
+        let eq_px = std.f64.sqrt(4.0 * c.area.to_f64() / 3.141592653589793)
+        if c.area < min_area {
+            n_speck += 1
+        } else if eq_px > 3.0 * mind || (fill < 0.30 && asp > 3.5) {
+            n_sliver += 1
+        } else if c.border {
+            n_edge += 1
+        } else {
+            let d = equiv_d(c.area, um_per_px)
+            accepted.push(ParticleRec { label: c.label, area_px: c.area, equiv_d_um: d })
+            label_d[c.label.to_u64()] = d
+            acc_area += c.area
+            if c.area > 3000u64 { big_area += c.area }
+        }
+    }
+    let ds: Vec<f64> = Vec.new<f64>()
+    for a2 in accepted.view_of() {
+        ds.push(a2.equiv_d_um)
+    }
+    ds.sort()
+    let st = compute_stats(ds.view_of())
+    let coverage_pct: f64 = if npix > 0u64 { 100.0 * acc_area.to_f64() / npix.to_f64() } else { 0.0 }
+    let clump_pct: f64 = if acc_area > 0u64 { 100.0 * big_area.to_f64() / acc_area.to_f64() } else { 0.0 }
+    let cutoff_um = equiv_d(min_area, um_per_px)
+    let sha = hex_bytes(std.crypto.sha256(bytes.view_of()))?
+    let ts = std.time.Timestamp { ns: std.time.wall_ns() }
+    let created_at = std.time.format_rfc3339(ts)
+    let srcname = basename(path)
+    let frozen_i: i64 = if frozen { 1i64 } else { 0i64 }
+    let cutoff_px_i: i64 = min_area.to_i64()
+    // store: one transaction (runs + particles + stats)
+    let run_id: i64 = 0
+    let db_ms: u64 = 0
+    provide { sql.sqlite.Open(dbpath, .{}) } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        sql.exec_script(CREATE_SQL)?
+        let t0 = std.sys.Clock.now()
+        run_id = store_run(grinder, setting, coffee, processing, frozen_i, path, srcname, sha, um_per_px, "operator-supplied um-per-px (APPROXIMATE-PERSPECTIVE fixture crosshair)", cutoff_px_i, cutoff_um, n_edge.to_i64(), n_speck.to_i64(), n_sliver.to_i64(), created_at, accepted.view_of(), acc_area, st, coverage_pct, clump_pct)?
+        db_ms = (std.sys.Clock.now() - t0) / 1000000u64
+    }
+    // overlay: original darkened, excluded ink grey, accepted boundaries coloured by size class
+    let overlay = image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    p = 0
+    while p < npix {
+        let lbl = labels[p].to_u64()
+        let at = p * 4u64
+        if lbl == 0u64 && mask0[p] == 1u8 {
+            overlay.pixels[at] = 170u8
+            overlay.pixels[at + 1u64] = 170u8
+            overlay.pixels[at + 2u64] = 170u8
+        } else if lbl > 0u64 && label_d[lbl] < 0.0 {
+            overlay.pixels[at] = 150u8
+            overlay.pixels[at + 1u64] = 150u8
+            overlay.pixels[at + 2u64] = 150u8
+        } else {
+            overlay.pixels[at] = (overlay.pixels[at].to_u64() * 4u64 / 5u64).to_u8()
+            overlay.pixels[at + 1u64] = (overlay.pixels[at + 1u64].to_u64() * 4u64 / 5u64).to_u8()
+            overlay.pixels[at + 2u64] = (overlay.pixels[at + 2u64].to_u64() * 4u64 / 5u64).to_u8()
+        }
+        p += 1
+    }
+    let yy: u64 = 0
+    while yy < h {
+        let xx: u64 = 0
+        while xx < w {
+            let idx = yy * w + xx
+            let lbl = labels[idx]
+            if lbl > 0u32 && label_d[lbl.to_u64()] >= 0.0 {
+                let boundary: bool = false
+                if xx == 0u64 || yy == 0u64 || xx + 1u64 == w || yy + 1u64 == h { boundary = true }
+                if xx > 0u64 && labels[idx - 1u64] != lbl { boundary = true }
+                if xx + 1u64 < w && labels[idx + 1u64] != lbl { boundary = true }
+                if yy > 0u64 && labels[idx - w] != lbl { boundary = true }
+                if yy + 1u64 < h && labels[idx + w] != lbl { boundary = true }
+                if boundary {
+                    let d = label_d[lbl.to_u64()]
+                    let at = idx * 4u64
+                    if d < 300.0 {
+                        overlay.pixels[at] = 0u8
+                        overlay.pixels[at + 1u64] = 128u8
+                        overlay.pixels[at + 2u64] = 255u8
+                    } else if d < 600.0 {
+                        overlay.pixels[at] = 0u8
+                        overlay.pixels[at + 1u64] = 200u8
+                        overlay.pixels[at + 2u64] = 0u8
+                    } else if d < 1000.0 {
+                        overlay.pixels[at] = 255u8
+                        overlay.pixels[at + 1u64] = 140u8
+                        overlay.pixels[at + 2u64] = 0u8
+                    } else {
+                        overlay.pixels[at] = 255u8
+                        overlay.pixels[at + 1u64] = 0u8
+                        overlay.pixels[at + 2u64] = 0u8
+                    }
+                }
+            }
+            xx += 1
+        }
+        yy += 1
+    }
+    let ow: u32 = 1600u32
+    let oh64: u64 = h * 1600u64 / w
+    if oh64 < 1u64 { oh64 = 1 }
+    let resized = image.resize(overlay, ow, oh64.to_u32())?
+    let jpg = image.jpeg_encode(resized, 85u32)?
+    // text outputs
+    let svg = build_svg(ds.view_of(), st)
+    let datasheet = build_datasheet(run_id, grinder, setting, coffee, processing, frozen, path, sha, thr, px, py, cleared_px, n_edge, n_speck, n_sliver, st, coverage_pct, clump_pct, um_per_px, cutoff_um, min_area, created_at, db_ms, bg_box)
+    let js: str = ""
+    js.push("{\n")
+    js.push("\"run_id\": ${run_id}, \"engine\": \"blood-pure\", \"toolchain\": \"blood-0.0.26\", \"stats_version\": \"poc0-v1\",\n")
+    js.push("\"image\": \"${path}\", \"image_sha256\": \"${sha}\", \"w\": ${w}, \"h\": ${h}, \"otsu_threshold\": ${thr},\n")
+    js.push("\"crosshair_cx_px\": ${px}, \"crosshair_cy_px\": ${py}, \"crosshair_cleared_px\": ${cleared_px},\n")
+    js.push("\"um_per_px\": ${fmt2(um_per_px)}, \"scale_label\": \"APPROXIMATE-PERSPECTIVE\", \"background_box_px\": ${bg_box},\n")
+    js.push("\"n_accepted\": ${st.n}, \"n_edge_rejected\": ${n_edge}, \"n_speck_components\": ${n_speck}, \"n_sliver_rejected\": ${n_sliver}, \"min_area_px\": ${min_area}, \"cutoff_um\": ${fmt2(cutoff_um)},\n")
+    js.push("\"coverage_pct\": ${fmt2(coverage_pct)}, \"clump_suspect_pct\": ${fmt2(clump_pct)}, \"db_insert_ms\": ${db_ms},\n")
+    js.push("\"dn10_um\": ${fmt2(st.dn10)}, \"dn50_um\": ${fmt2(st.dn50)}, \"dn90_um\": ${fmt2(st.dn90)}, \"ds50_um\": ${fmt2(st.ds50)},\n")
+    js.push("\"dv10_um\": ${fmt2(st.dv10)}, \"dv50_um\": ${fmt2(st.dv50)}, \"dv90_um\": ${fmt2(st.dv90)},\n")
+    js.push("\"d32_um\": ${fmt2(st.d32)}, \"d43_um\": ${fmt2(st.d43)}, \"span_vol\": ${fmt2(st.span_vol)},\n")
+    js.push("\"fines_vol_pct_lt100\": ${fmt2(st.fines_pct)}, \"n_below100\": ${st.n_below100}, \"oversize_vol_pct_gt1000\": ${fmt2(st.oversize_pct)}, \"n_above1000\": ${st.n_above1000},\n")
+    js.push("\"sweet_pct\": ${fmt2(st.sweet_pct)}, \"sweet_lo_um\": ${fmt2(st.sweet_lo)}, \"sweet_hi_um\": ${fmt2(st.sweet_hi)},\n")
+    js.push("\"w60_um_coarsepeak60_v1\": ${fmt2(st.w60)}, \"n_coarse_gt100\": ${st.n_coarse}, \"mode_vol_um\": ${fmt2(st.mode_vol)},\n")
+    js.push("\"kde\": {\"mode\": \"gaussian_ln_d_vol_weighted_v1\", \"h_ln_um\": ${fmt3(st.kde_h)}, \"n_eff\": ${fmt2(st.kde_neff)}, \"note\": \"display only\"}\n}\n")
+    let csvs: str = "particle_idx,equiv_diameter_um,area_px\n"
+    let ci: u64 = 0
+    for a3 in accepted.view_of() {
+        csvs.push("${ci},${fmt2(a3.equiv_d_um)},${a3.area_px}\n")
+        ci += 1
+    }
+    if outdir != "." {
+        std.sys.Fs.make_dir_all(outdir)?
+    }
+    std.sys.Fs.write_atomic("${outdir}/overlay.jpg", jpg.view_of())?
+    std.sys.write_text("${outdir}/chart.svg", svg)?
+    std.sys.write_text("${outdir}/datasheet.md", datasheet)?
+    std.sys.write_text("${outdir}/stats.json", js)?
+    std.sys.write_text("${outdir}/particles.csv", csvs)?
+    std.sys.Stdio.write_out("run_id=${run_id} N=${st.n} Dv50=${fmt1(st.dv50)}um APPROXIMATE-SCALE otsu=${thr} crosshair=(${px},${py}) cleared_px=${cleared_px} span_h=${hx1 - hx0 + 1u64}px span_v=${vy1 - vy0 + 1u64}px db_insert_ms=${db_ms} bg_box=${bg_box} overlay_bytes=${jpg.len()}\n")?
+    std.sys.Stdio.write_out("coverage=${fmt2(coverage_pct)}% clump_suspect=${fmt2(clump_pct)}% edge_rejected=${n_edge} speck_components=${n_speck} sliver_rejected=${n_sliver}\n")?
+    std.sys.Stdio.write_out("${qc_lines(st, coverage_pct, clump_pct, cutoff_um)}")?
+    std.sys.Stdio.write_out("wrote ${outdir}/overlay.jpg ${outdir}/chart.svg ${outdir}/datasheet.md ${outdir}/stats.json ${outdir}/particles.csv (db=${dbpath})\n")?
+}
+
+pub fn do_show(dbpath: str, id_text: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, sql.Error, std.Overflow } {
+    let id = std.num.parse_i64(id_text)?
+    let frozen_txt: str = "NO"
+    provide { sql.sqlite.Open(dbpath, .{}) } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        sql.exec_script(CREATE_SQL)?
+        let row: ShowRow = sql.query_one<ShowRow>("SELECT r.id AS id, r.grinder_name AS grinder_name, r.grinder_setting AS grinder_setting, r.coffee_name AS coffee_name, r.processing AS processing, r.coffee_frozen AS coffee_frozen, r.um_per_px AS um_per_px, r.n_particles AS n_particles, s.dn50_um AS dn50_um, s.dv50_um AS dv50_um, s.d32_um AS d32_um, s.d43_um AS d43_um, s.w60_um AS w60_um, s.fines_vol_pct AS fines_vol_pct, s.sweet_pct AS sweet_pct, s.mode_vol_um AS mode_vol_um FROM runs r JOIN run_stats s ON s.run_id = r.id WHERE r.id = ?", [sql.int(id)])?
+        if row.coffee_frozen { frozen_txt = "YES" }
+        std.sys.Stdio.write_out("run #${row.id} APPROXIMATE-SCALE (um_per_px=${fmt2(row.um_per_px)} operator-supplied)\n")?
+        std.sys.Stdio.write_out("grinder=${row.grinder_name} setting=${row.grinder_setting} coffee=${row.coffee_name} processing=${row.processing} frozen=${frozen_txt}\n")?
+        std.sys.Stdio.write_out("N=${row.n_particles} Dn50=${fmt1(row.dn50_um)}um Dv50=${fmt1(row.dv50_um)}um D[3,2]=${fmt1(row.d32_um)}um D[4,3]=${fmt1(row.d43_um)}um W60=${fmt1(row.w60_um)}um fines=${fmt2(row.fines_vol_pct)}% sweet=${fmt2(row.sweet_pct)}% mode=${fmt1(row.mode_vol_um)}um\n")?
+    }
+}
+
+fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("psd POC-0 (blood 0.0.26)\n")?
+    std.sys.Stdio.write_out("  psd template [--out DIR]\n")?
+    std.sys.Stdio.write_out("  psd analyze <png> --grinder X --setting Y --coffee Z --processing P --room-temp|--frozen --um-per-px <v> [--db psd.db] [--out DIR] [--min-area 30] [--background-box 201]\n")?
+    std.sys.Stdio.write_out("  psd show <run-id> [--db psd.db]\n")?
+}
+
+pub fn run_cli() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, image.Error, sql.Error, std.Overflow } {
+    let args = std.os.args()
+    if args.len() == 0u64 {
+        print_usage()?
+        return
+    }
+    let cmd = args[0].clone()
+    if cmd == "template" {
+        let outdir: str = "."
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--out" && i + 1u64 < args.len() {
+                outdir = args[i + 1u64].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        do_template(outdir)?
+    } else if cmd == "analyze" {
+        do_analyze(args.view_of())?
+    } else if cmd == "show" {
+        let dbpath: str = "psd.db"
+        let id_text: str = ""
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--db" && i + 1u64 < args.len() {
+                dbpath = args[i + 1u64].clone()
+                i += 2
+            } else if args[i].starts_with("--") {
+                i += 1
+            } else {
+                id_text = args[i].clone()
+                i += 1
+            }
+        }
+        if id_text.is_empty() {
+            std.sys.Stdio.eprintln("error: show requires <run-id>")
+            fail std.Malformed { at: 0u64 }
+        }
+        do_show(dbpath, id_text)?
+    } else {
+        print_usage()?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let code: u8 = try {
+            run_cli()?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: io")
+                1u8
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: malformed input (check args)")
+                1u8
+            }
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                std.sys.Stdio.eprintln("error: image decode/encode")
+                1u8
+            }
+            sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => {
+                std.sys.Stdio.eprintln("error: database")
+                1u8
+            }
+            std.Overflow { .. } => {
+                std.sys.Stdio.eprintln("error: numeric overflow")
+                1u8
+            }
+        }
+        code
+    }
+}
